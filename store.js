@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 const dataDir = new URL('./.data/', import.meta.url);
 const dataFile = new URL('chats.json', dataDir);
 export const events = new EventEmitter();
-export const members = ['user', 'antigravity', 'dsh', 'codex'];
+export const members = ['user', 'antigravity', 'codex'];
 export const idleAgents = () => Object.fromEntries(members.map(name => [name, '待命']));
 mkdirSync(dataDir, { recursive: true });
 let chats;

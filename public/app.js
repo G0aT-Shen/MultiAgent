@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-const activeMembers = ['user', 'antigravity', 'dsh', 'codex'];
+const activeMembers = ['user', 'antigravity', 'codex'];
 const names = { user: '我', antigravity: 'Antigravity', dsh: 'DSH', codex: 'Codex', claude: 'Claude' };
 const initials = { user: '我', antigravity: 'A', dsh: 'DS', codex: 'Cx', claude: 'Cl' };
 const steps = ['dispatch', 'coding', 'review', 'done'];
@@ -90,10 +90,11 @@ function renderList() {
 
 function renderState() {
   if (!active) return;
-  $('#chat-title').innerHTML = `${escape(active.title)} <span>(4)</span>`;
+  $('#chat-title').innerHTML = `${escape(active.title)} <span>(${activeMembers.length})</span>`;
+  $('#member-count').textContent = activeMembers.length;
   $('#project-path').textContent = active.projectDir;
   $('#project-path').title = active.projectDir;
-  $('#agent-pills').innerHTML = ['antigravity', 'dsh', 'codex'].map(sender => {
+  $('#agent-pills').innerHTML = ['antigravity', 'codex'].map(sender => {
     const state = active.agents[sender];
     return `<div class="agent-pill${state !== '待命' ? ' busy' : ''}" title="${names[sender]} · ${escape(state)}"><i class="status-dot"></i>${names[sender]}<span class="pill-state">${escape(state)}</span></div>`;
   }).join('');
