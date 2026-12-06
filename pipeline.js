@@ -3,18 +3,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, watch } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   appendMessageLog, getChat, getQuotaSnapshot, idleAgents, isAgentAvailable,
   leastUsedAvailable, putMessage, recordUsage, setCooldown, updateState
 } from './store.js';
-import { execute as bridgeExec } from '/Users/hanyangshen/杂活/dsh-codex-bridge/cli.mjs';
-import { DEFAULT_ROOT as bridgeRoot, isTerminal, jobDir as bridgeJobDir, readProgress, readStatus } from '/Users/hanyangshen/杂活/dsh-codex-bridge/protocol.js';
-import { listCodexRequests, putSharedMemory, readJobEvents, readSharedMemory } from '/Users/hanyangshen/杂活/dsh-codex-bridge/shared.mjs';
 
-const codex = '/Users/hanyangshen/Desktop/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
-const agy = '/Applications/Gemini.app/Contents/Helpers/agy';
-const defaultAgyModel = 'gemini-4-neon-high';
-const defaultCodexModel = 'gpt-6.2-sol';
+const bridgeDir = process.env.DSH_BRIDGE_DIR || '/Users/hanyangshen/杂活/dsh-codex-bridge';
+const bridgeModule = name => import(pathToFileURL(join(bridgeDir, name)).href);
+const { execute: bridgeExec } = await bridgeModule('cli.mjs');
+const { DEFAULT_ROOT: bridgeRoot, isTerminal, jobDir: bridgeJobDir, readProgress, readStatus } = await bridgeModule('protocol.js');
+const { listCodexRequests, putSharedMemory, readJobEvents, readSharedMemory } = await bridgeModule('shared.mjs');
+
+const codex = process.env.CODEX_BIN || '/Users/hanyangshen/Desktop/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+const agy = process.env.AGY_BIN || '/Applications/Gemini.app/Contents/Helpers/agy';
+const defaultAgyModel = process.env.AGY_MODEL || 'gemini-4-neon-high';
+const defaultCodexModel = process.env.CODEX_MODEL || 'gpt-6.2-sol';
 const defaultCodexEffort = 'high';
 const codexBaseConfig = [
   '-m', defaultCodexModel,
@@ -762,7 +766,7 @@ async function runAgy(run, chat, messageId, prompt, options = {}) {
   };
   const checkAuthPrompt = (chunk, child) => {
     if (/Authentication required|Please sign in/i.test(chunk)) {
-      run.abortError = new Error('Antigravity CLI（agy）尚未登录，请先在终端运行 /Applications/Gemini.app/Contents/Helpers/agy 完成一次登录。');
+      run.abortError = new Error(`Antigravity CLI（agy）尚未登录，请先在终端运行 ${agy} 完成一次登录。`);
       signalGroup(child?.pid, 'SIGTERM');
       return true;
     }
@@ -856,10 +860,7 @@ async function runSingleReview(run, chat, reviewer, tmpDir, schemaFile, round, j
     const reviewing = putMessage(chat.id, { sender: 'codex', text: round > 1 ? `正在复核（第 ${round} 轮）` : '正在审核', kind: 'codex-review', logs: '' });
     run.reviewTail = '';
     const reviewFile = join(tmpDir, `codex_review_${round}.json`);
-    const baseArgs = ['exec', '-C', chat.projectDir, '-s', 'read-only', ...codexBaseConfig, '-c', `model_reasoning_effort="${defaultCodexEffort}"`];
-    const args = resuming
-      ? [...baseArgs, 'resume', sessionState.codex, '--json', '--output-schema', schemaFile, '-o', reviewFile, reviewPrompt]
-      : [...baseArgs, '--json', '--output-schema', schemaFile, '-o', reviewFile, reviewPrompt];
+    const args = codexArgs(chat.projectDir, 'read-only', sessionState.codex, ['--output-schema', schemaFile, '-o', reviewFile, reviewPrompt]);
     const { text: raw, sessionId } = await runCodexJson(run, chat, reviewing.id, args, reviewFile, '已生成审核结论');
     if (sessionId) sessionState.codex = sessionId;
     const review = JSON.parse(raw);
@@ -929,7 +930,7 @@ async function runTriPartyDeliberation(run, chat, tmpDir, taskGoal, taskDiff, fa
     isAgentAvailable('codex')
       ? (async () => {
         const outFile = join(tmpDir, 'deliberate_codex.txt');
-        const args = ['exec', '-C', chat.projectDir, '-s', 'read-only', ...codexBaseConfig, '-c', `model_reasoning_effort="${defaultCodexEffort}"`, '--json', '-o', outFile, codexPrompt];
+        const args = codexArgs(chat.projectDir, 'read-only', null, ['-o', outFile, codexPrompt]);
         const r = await runCodexJson(run, chat, null, args, outFile, '审议完成');
         return r.text;
       })()
@@ -962,29 +963,175 @@ function selectBatchRepairTargets(batchMeta, issuesText) {
   return matched.length ? matched : batchMeta;
 }
 
-async function executeDirectSpecialist(run, chat, agent, tmpDir, baseTree, promptText, readOnly, prevSessionId = null) {
+function codexArgs(projectDir, sandbox, sessionId, tail) {
+  return ['exec', '-C', projectDir, '-s', sandbox, ...codexBaseConfig, '-c', `model_reasoning_effort="${defaultCodexEffort}"`, ...(sessionId ? ['resume', sessionId] : []), '--json', ...tail];
+}
+
+async function executeDirectSpecialist(run, chat, agent, tmpDir, baseTree, promptText, readOnly, prevSessionId = null, labels = { stage: 'coding', state: '处理中', pending: '正在处理' }) {
+  updateState(chat.id, { stage: labels.stage, agents: { ...idleAgents(), [agent]: labels.state } });
+  const working = putMessage(chat.id, { sender: agent, text: labels.pending, kind: `${agent}-run`, logs: '' });
+  run.activeMessageId = working.id;
+  let result;
   if (agent === 'antigravity') {
-    updateState(chat.id, { stage: 'coding', agents: { ...idleAgents(), antigravity: '处理中' } });
-    const working = putMessage(chat.id, { sender: 'antigravity', text: '正在处理', kind: 'antigravity-run', logs: '' });
     const { text, conversationId } = await runAgy(run, chat, working.id, promptText, { readOnly, conversationId: prevSessionId });
-    const currTree = await captureTree(run, chat.projectDir, tmpDir);
-    const diff = await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-    putMessage(chat.id, { id: working.id, text, ...(diff.fileCount > 0 ? { diff: diff.diff } : {}) });
-    return { text, currTree, diff, sessionId: conversationId, messageId: working.id };
+    result = { text, sessionId: conversationId };
+  } else {
+    run.reviewTail = '';
+    const outFile = join(tmpDir, `codex_work_${randomUUID()}.txt`);
+    const args = codexArgs(chat.projectDir, readOnly ? 'read-only' : 'workspace-write', prevSessionId, ['-o', outFile, promptText]);
+    const { text, sessionId } = await runCodexJson(run, chat, working.id, args, outFile, '已完成');
+    result = { text: text || '执行完成', sessionId };
   }
-  updateState(chat.id, { stage: 'coding', agents: { ...idleAgents(), codex: '处理中' } });
-  const working = putMessage(chat.id, { sender: 'codex', text: '正在处理', kind: 'codex-run', logs: '' });
-  run.reviewTail = '';
-  const outFile = join(tmpDir, `codex_work_${randomUUID()}.txt`);
-  const baseArgs = ['exec', '-C', chat.projectDir, '-s', readOnly ? 'read-only' : 'workspace-write', ...codexBaseConfig, '-c', `model_reasoning_effort="${defaultCodexEffort}"`];
-  const args = prevSessionId
-    ? [...baseArgs, 'resume', prevSessionId, '--json', '-o', outFile, promptText]
-    : [...baseArgs, '--json', '-o', outFile, promptText];
-  const { text, sessionId } = await runCodexJson(run, chat, working.id, args, outFile, '已完成');
   const currTree = await captureTree(run, chat.projectDir, tmpDir);
   const diff = await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-  putMessage(chat.id, { id: working.id, text: text || '执行完成', ...(diff.fileCount > 0 ? { diff: diff.diff } : {}) });
-  return { text: text || '执行完成', currTree, diff, sessionId, messageId: working.id };
+  putMessage(chat.id, { id: working.id, text: result.text, ...(diff.fileCount > 0 ? { diff: diff.diff } : {}) });
+  run.activeMessageId = null;
+  return { ...result, currTree, diff };
+}
+
+function routeText(triage, executor) {
+  const redirected = executor !== triage.primary;
+  return `路由：${triage.reason}${redirected ? `（${agentDisplay[triage.primary]} 不可用，切至 ${agentDisplay[executor]}）` : ''}`;
+}
+
+async function createDshWorker(ctx, projectMap, handoffNote) {
+  const { run, chat, triage, taskGoal, tmpDir } = ctx;
+  const batch = triage.category === 'batch' && !handoffNote;
+  updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '指挥中' } });
+  let items;
+  if (batch) {
+    const jobIds = await runDshBatch(run, chat, triage.subtasks, projectMap);
+    items = jobIds.map((jobId, i) => ({ jobId, subtask: triage.subtasks[i], eventCursor: 0, attempt: 1, steps: 0, label: `子任务 ${i + 1}/${jobIds.length}` }));
+    putMessage(chat.id, { sender: 'antigravity', text: `${routeText(triage, 'dsh')}\n${items.map(item => `@DSH [${item.jobId}] ${item.label}：${item.subtask.goal.slice(0, 100)}`).join('\n')}` });
+  } else {
+    const jobId = await runDshJob(run, chat, taskGoal, {
+      projectMap,
+      matchedFiles: triage.matchedFiles,
+      writeScope: triage.writeScope || [chat.projectDir],
+      maxSteps: triage.maxSteps ?? 20,
+      wrapUpSteps: triage.wrapUpSteps ?? 4,
+      direct: triage.readOnly,
+      extraNotes: handoffNote
+    });
+    items = [{ jobId, eventCursor: 0, attempt: 1, steps: 0, label: '' }];
+    putMessage(chat.id, { sender: 'antigravity', text: `${routeText(triage, 'dsh')}\n@DSH [${jobId}] ${taskGoal.replace(/\s+/g, ' ').slice(0, 180)}` });
+  }
+  let pending = items;
+  let targets = items;
+  const notify = (list, verdict, text) => Promise.all(list.map(item => runBridge(run, ['review', item.jobId, verdict, text.slice(0, 1000)])));
+  return {
+    label: batch ? `并行 ${items.length} 个 DSH 子任务` : `DSH 任务 ${items[0].jobId}`,
+    reviewLabel: batch ? `并行批次(${items.length}个任务)` : `任务 ${items[0].jobId}`,
+    reviewer: 'dsh',
+    async work(round, prevTree) {
+      updateState(chat.id, { stage: 'coding', agents: { ...idleAgents(), dsh: batch ? `并行编码中 (${pending.length})` : '编码中' } });
+      const results = await Promise.all(pending.map(item => waitDshJob(run, chat, item.jobId, {
+        round,
+        eventCursor: item.eventCursor,
+        label: item.label,
+        tmpDir,
+        prevTree,
+        direct: triage.readOnly,
+        collectDiff: !batch
+      })));
+      pending.forEach((item, i) => Object.assign(item, { eventCursor: results[i].eventCursor, attempt: results[i].attempt, steps: results[i].steps }));
+      if (!batch) return { currTree: results[0].currTree, roundDiff: results[0].roundDiff, brief: compactDigest(results[0].digestData, results[0].summaryText) };
+      const currTree = await captureTree(run, chat.projectDir, tmpDir);
+      return {
+        currTree,
+        roundDiff: await collectRangeDiff(run, chat.projectDir, prevTree, currTree),
+        brief: results.map((res, i) => `### ${pending[i].label} (${res.jobId})\n${compactDigest(res.digestData, res.summaryText)}`).join('\n\n')
+      };
+    },
+    accept: text => notify(items, 'accepted', text),
+    async reject(text, issues) {
+      targets = batch ? selectBatchRepairTargets(items, issues) : items;
+      await notify(targets, 'changes_requested', text);
+    },
+    async repair(round, instruction) {
+      const ids = targets.map(item => item.jobId);
+      updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '指挥中' } });
+      putMessage(chat.id, { sender: 'antigravity', text: `@DSH [${ids.join(', ')}] 进入第 ${round + 1} 轮返工。` });
+      await Promise.all(targets.map(item => runBridge(run, ['repair', item.jobId, instruction, ...(item.steps >= freshRepairStepThreshold ? ['--fresh'] : [])])));
+      run.jobId = ids[0];
+      run.jobIds = ids;
+      await Promise.all(targets.map(item => waitRepairStart(run, item.jobId, item.attempt)));
+      pending = targets;
+    }
+  };
+}
+
+function createSpecialistWorker(ctx, executor, projectMap, handoffNote) {
+  const { run, chat, triage, taskGoal, tmpDir } = ctx;
+  let session = null;
+  let instruction = '';
+  putMessage(chat.id, { sender: 'antigravity', text: routeText(triage, executor) });
+  return {
+    label: agentDisplay[executor],
+    reviewLabel: `${agentDisplay[executor]} 改动`,
+    reviewer: executor,
+    async work(round, prevTree) {
+      const prompt = round === 1
+        ? `${handoffNote ? `${handoffNote}\n\n` : ''}${taskGoal}\n\n编码要求：只做满足需求的最小实现；仅在边界做校验；不吞异常；不加未要求的备注、helper text、防御性套话或测试文件。\n${triage.matchedFiles.length ? `重点候选文件：${triage.matchedFiles.join(', ')}\n` : ''}${handoffNote ? '' : `\n${projectMap.card}`}`
+        : `第 ${round} 轮返工：${instruction}`;
+      const res = await executeDirectSpecialist(run, chat, executor, tmpDir, prevTree, prompt, triage.readOnly, session);
+      session = res.sessionId;
+      return { currTree: res.currTree, roundDiff: res.diff, brief: res.text.slice(0, 1200) };
+    },
+    accept: async () => {},
+    reject: async () => {},
+    repair: async (round, text) => { instruction = text; }
+  };
+}
+
+async function runRounds(ctx, worker) {
+  const { run, chat, triage, taskGoal, tmpDir, schemaFile, baseTree, failureHistory, reviewSessions } = ctx;
+  let prevTree = baseTree;
+  let reviewedTree = baseTree;
+  for (let round = 1; ; round++) {
+    run.round = round;
+    const roundSuffix = round > 1 ? `（第 ${round} 轮）` : '';
+    const { currTree, roundDiff, brief } = await worker.work(round, prevTree);
+    const taskDiff = round === 1 ? roundDiff : await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
+    prevTree = currTree;
+
+    const preIssues = await runPreCheck(run, chat.projectDir, taskGoal, taskDiff, roundDiff, triage.readOnly);
+    let issues;
+    let verdictText;
+    if (preIssues.length) {
+      issues = preIssues.map(item => `- ${item}`).join('\n');
+      verdictText = issues;
+      failureHistory.push(`第 ${round} 轮本地预检未通过：\n${issues}`);
+      putMessage(chat.id, { sender: 'antigravity', text: `本地预检未通过（第 ${round} 轮）：\n${issues}` });
+    } else if (triage.reviewMode === 'precheck' || triage.readOnly) {
+      await worker.accept('本地预检通过');
+      updateState(chat.id, { stage: 'done', running: false, agents: idleAgents() });
+      if (!triage.readOnly) putMessage(chat.id, { sender: 'antigravity', text: `本地预检通过：${worker.label} 已完成${roundSuffix}。` });
+      return;
+    } else {
+      const reviewDiff = reviewedTree === baseTree ? taskDiff : await collectRangeDiff(run, chat.projectDir, reviewedTree, currTree);
+      const { review, reviewText } = await runBalancedReview(run, chat, tmpDir, schemaFile, round, worker.reviewLabel, taskGoal, brief, reviewDiff, reviewSessions, worker.reviewer);
+      reviewedTree = currTree;
+      if (review.verdict === 'PASS') {
+        await worker.accept(reviewText);
+        updateState(chat.id, { stage: 'done', running: false, agents: idleAgents() });
+        putMessage(chat.id, { sender: 'antigravity', text: `验收通过：${worker.label}${roundSuffix}。` });
+        return;
+      }
+      issues = (review.must_fix.length ? review.must_fix : review.issues).map(item => `- ${item}`).join('\n');
+      verdictText = reviewText;
+      failureHistory.push(`第 ${round} 轮审核未通过：\n${issues}`);
+    }
+
+    await worker.reject(verdictText, issues);
+    if (round < maxRounds) {
+      await worker.repair(round, `请逐项修复以下问题并重新验证，勿重做无关部分：\n\n${failureHistory.at(-1)}`);
+      continue;
+    }
+    await runTriPartyDeliberation(run, chat, tmpDir, taskGoal, taskDiff, failureHistory);
+    updateState(chat.id, { stage: 'rejected', running: false, agents: idleAgents() });
+    return;
+  }
 }
 
 async function pipeline(run, chat, prompt, taskGoal = prompt) {
@@ -1009,294 +1156,30 @@ async function pipeline(run, chat, prompt, taskGoal = prompt) {
       throw new Error('所有成员当前均在冷却中或桥接离线，请恢复任一成员冷却状态或启动 DSH 桌面应用后重试。');
     }
 
+    const ctx = { run, chat, triage, taskGoal, tmpDir, schemaFile, baseTree, failureHistory: [], reviewSessions: {} };
     let handoffNote = '';
-    let lastDiff = { diff: '', fileCount: 0, changedFiles: [], addedFiles: [], existingFiles: [], nameStatus: '' };
-    const failureHistory = [];
-    const reviewSessions = {};
-
     for (let idx = 0; idx < availableOrder.length; idx++) {
       const executor = availableOrder[idx];
-      const redirected = executor !== triage.primary;
-
-      if (executor === 'dsh' && triage.category === 'batch' && !handoffNote) {
-        try {
-          updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '指挥中' } });
-          const jobIds = await runDshBatch(run, chat, triage.subtasks, projectMap);
-          const batchMeta = jobIds.map((jobId, i) => ({
-            jobId,
-            subtask: triage.subtasks[i],
-            eventCursor: 0,
-            attempt: 1,
-            steps: 0,
-            label: `子任务 ${i + 1}/${jobIds.length}`
-          }));
-          putMessage(chat.id, {
-            sender: 'antigravity',
-            text: `路由：${triage.reason}\n${batchMeta.map(item => `@DSH [${item.jobId}] ${item.label}：${item.subtask.goal.slice(0, 100)}`).join('\n')}`
-          });
-
-          let prevTree = baseTree;
-          let reviewedTree = baseTree;
-          let pendingItems = batchMeta;
-
-          for (let round = 1; round <= maxRounds; round++) {
-            run.round = round;
-            updateState(chat.id, { stage: 'coding', agents: { ...idleAgents(), dsh: `并行编码中 (${pendingItems.length})` } });
-            const results = await Promise.all(pendingItems.map(item => waitDshJob(run, chat, item.jobId, {
-              round,
-              eventCursor: item.eventCursor,
-              label: item.label,
-              collectDiff: false
-            })));
-            for (let i = 0; i < pendingItems.length; i++) {
-              pendingItems[i].eventCursor = results[i].eventCursor;
-              pendingItems[i].attempt = results[i].attempt;
-              pendingItems[i].steps = results[i].steps;
-            }
-            const currTree = await captureTree(run, chat.projectDir, tmpDir);
-            const roundDiff = await collectRangeDiff(run, chat.projectDir, prevTree, currTree);
-            const taskDiff = round === 1 ? roundDiff : await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-            prevTree = currTree;
-            lastDiff = taskDiff;
-
-            const preIssues = await runPreCheck(run, chat.projectDir, taskGoal, taskDiff, roundDiff);
-            if (preIssues.length) {
-              const preReport = preIssues.map(item => `- ${item}`).join('\n');
-              failureHistory.push(`第 ${round} 轮本地预检未通过：\n${preReport}`);
-              putMessage(chat.id, { sender: 'antigravity', text: `本地预检未通过（第 ${round} 轮）：\n${preReport}` });
-              const targets = selectBatchRepairTargets(batchMeta, preReport);
-              await Promise.all(targets.map(item => runBridge(run, ['review', item.jobId, 'changes_requested', preReport.slice(0, 1000)])));
-              if (round < maxRounds) {
-                updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '指挥中' } });
-                putMessage(chat.id, { sender: 'antigravity', text: `@DSH [${targets.map(item => item.jobId).join(', ')}] 进入第 ${round + 1} 轮返工。` });
-                await Promise.all(targets.map(item => runBridge(run, ['repair', item.jobId, `第 ${round} 轮本地预检未通过，请修复：\n\n${preReport}`, ...(item.steps >= freshRepairStepThreshold ? ['--fresh'] : [])])));
-                run.jobIds = targets.map(item => item.jobId);
-                await Promise.all(targets.map(item => waitRepairStart(run, item.jobId, item.attempt)));
-                pendingItems = targets;
-                continue;
-              }
-              await runTriPartyDeliberation(run, chat, tmpDir, taskGoal, taskDiff, failureHistory);
-              updateState(chat.id, { stage: 'rejected', running: false, agents: idleAgents() });
-              return;
-            }
-
-            const reviewDiff = reviewedTree === baseTree ? taskDiff : await collectRangeDiff(run, chat.projectDir, reviewedTree, currTree);
-            const digestBrief = results.map((res, i) => `### ${pendingItems[i].label} (${res.jobId})\n${compactDigest(res.digestData, res.summaryText)}`).join('\n\n');
-            const { review, reviewText } = await runBalancedReview(
-              run, chat, tmpDir, schemaFile, round, `并行批次(${jobIds.length}个任务)`, taskGoal, digestBrief, reviewDiff, reviewSessions, 'dsh'
-            );
-            reviewedTree = currTree;
-
-            if (review.verdict === 'PASS') {
-              await Promise.all(batchMeta.map(item => runBridge(run, ['review', item.jobId, 'accepted', reviewText.slice(0, 1000)])));
-              updateState(chat.id, { stage: 'done', running: false, agents: idleAgents() });
-              putMessage(chat.id, { sender: 'antigravity', text: `验收通过：并行 ${batchMeta.length} 个 DSH 子任务完成${round > 1 ? `（第 ${round} 轮）` : ''}。` });
-              return;
-            }
-
-            const fixes = (review.must_fix.length ? review.must_fix : review.issues).map(item => `- ${item}`).join('\n');
-            failureHistory.push(`第 ${round} 轮审核未通过：\n${fixes}`);
-            const targets = selectBatchRepairTargets(batchMeta, fixes);
-            await Promise.all(targets.map(item => runBridge(run, ['review', item.jobId, 'changes_requested', reviewText.slice(0, 1000)])));
-            if (round < maxRounds) {
-              updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '指挥中' } });
-              putMessage(chat.id, { sender: 'antigravity', text: `@DSH [${targets.map(item => item.jobId).join(', ')}] 进入第 ${round + 1} 轮返工。` });
-              await Promise.all(targets.map(item => runBridge(run, ['repair', item.jobId, `第 ${round} 轮审核未通过，请逐项修复并重新验证：\n\n${fixes}`, ...(item.steps >= freshRepairStepThreshold ? ['--fresh'] : [])])));
-              run.jobIds = targets.map(item => item.jobId);
-              await Promise.all(targets.map(item => waitRepairStart(run, item.jobId, item.attempt)));
-              pendingItems = targets;
-              continue;
-            }
-            await runTriPartyDeliberation(run, chat, tmpDir, taskGoal, taskDiff, failureHistory);
-            updateState(chat.id, { stage: 'rejected', running: false, agents: idleAgents() });
-            return;
-          }
-          return;
-        } catch (error) {
-          if (error.quotaExhausted && idx + 1 < availableOrder.length) {
-            const currTree = await captureTree(run, chat.projectDir, tmpDir);
-            lastDiff = await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-            handoffNote = buildHandoffPack('dsh', taskGoal, projectMap, lastDiff, error.message);
-            putMessage(chat.id, { sender: 'antigravity', text: `DSH 触发限额已进入冷却，携带交接包切换至 ${agentDisplay[availableOrder[idx + 1]]}。` });
-            continue;
-          }
-          throw error;
-        }
-      }
-
-      if (executor === 'dsh') {
-        try {
-          updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '指挥中' } });
-          const jobId = await runDshJob(run, chat, taskGoal, {
-            projectMap,
-            matchedFiles: triage.matchedFiles,
-            writeScope: triage.writeScope || [chat.projectDir],
-            maxSteps: triage.maxSteps ?? 20,
-            wrapUpSteps: triage.wrapUpSteps ?? 4,
-            direct: triage.readOnly,
-            extraNotes: handoffNote
-          });
-          putMessage(chat.id, {
-            sender: 'antigravity',
-            text: `路由：${triage.reason}${redirected ? `（${agentDisplay[triage.primary]} 冷却中，切至 DSH）` : ''}\n@DSH [${jobId}] ${taskGoal.replace(/\s+/g, ' ').slice(0, 180)}`
-          });
-
-          let eventCursor = 0;
-          let prevTree = baseTree;
-          let reviewedTree = baseTree;
-
-          for (let round = 1; round <= maxRounds; round++) {
-            run.round = round;
-            updateState(chat.id, { stage: 'coding', agents: { ...idleAgents(), dsh: '编码中' } });
-            const result = await waitDshJob(run, chat, jobId, { round, eventCursor, tmpDir, prevTree, direct: triage.readOnly });
-            eventCursor = result.eventCursor;
-            const { digestData, summaryText, currTree, roundDiff, attempt, steps } = result;
-            prevTree = currTree;
-
-            const taskDiff = round === 1 ? roundDiff : await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-            lastDiff = taskDiff;
-            const preIssues = await runPreCheck(run, chat.projectDir, taskGoal, taskDiff, roundDiff, triage.readOnly);
-            if (preIssues.length) {
-              const preReport = preIssues.map(item => `- ${item}`).join('\n');
-              failureHistory.push(`第 ${round} 轮本地预检未通过：\n${preReport}`);
-              putMessage(chat.id, { sender: 'antigravity', text: `本地预检未通过（第 ${round} 轮）：\n${preReport}` });
-              await runBridge(run, ['review', jobId, 'changes_requested', preReport.slice(0, 1000)]);
-              if (round < maxRounds) {
-                updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '指挥中' } });
-                putMessage(chat.id, { sender: 'antigravity', text: `@DSH [${jobId}] 进入第 ${round + 1} 轮返工。` });
-                await runBridge(run, ['repair', jobId, `第 ${round} 轮本地预检未通过，请直接修复：\n\n${preReport}`, ...(steps >= freshRepairStepThreshold ? ['--fresh'] : [])]);
-                run.jobId = jobId;
-                run.jobIds = [jobId];
-                await waitRepairStart(run, jobId, attempt);
-                continue;
-              }
-              await runTriPartyDeliberation(run, chat, tmpDir, taskGoal, taskDiff, failureHistory);
-              updateState(chat.id, { stage: 'rejected', running: false, agents: idleAgents() });
-              return;
-            }
-
-            if (triage.reviewMode === 'precheck') {
-              await runBridge(run, ['review', jobId, 'accepted', '本地预检通过']);
-              updateState(chat.id, { stage: 'done', running: false, agents: idleAgents() });
-              putMessage(chat.id, { sender: 'antigravity', text: `本地预检通过：DSH 任务 ${jobId} 已完成${round > 1 ? `（第 ${round} 轮）` : ''}。` });
-              return;
-            }
-
-            const reviewDiff = reviewedTree === baseTree ? taskDiff : await collectRangeDiff(run, chat.projectDir, reviewedTree, currTree);
-            const digestBrief = compactDigest(digestData, summaryText);
-            const { review, reviewText } = await runBalancedReview(
-              run, chat, tmpDir, schemaFile, round, `任务 ${jobId}`, taskGoal, digestBrief, reviewDiff, reviewSessions, 'dsh'
-            );
-            reviewedTree = currTree;
-
-            updateState(chat.id, { stage: 'review', agents: { ...idleAgents(), antigravity: '验收中' } });
-            await runBridge(run, ['review', jobId, review.verdict === 'PASS' ? 'accepted' : 'changes_requested', reviewText.slice(0, 1000)]);
-
-            if (review.verdict === 'PASS') {
-              updateState(chat.id, { stage: 'done', running: false, agents: idleAgents() });
-              putMessage(chat.id, { sender: 'antigravity', text: `验收通过：DSH 任务 ${jobId}${round > 1 ? `（第 ${round} 轮）` : ''}。` });
-              return;
-            }
-
-            const fixes = (review.must_fix.length ? review.must_fix : review.issues).map(item => `- ${item}`).join('\n');
-            failureHistory.push(`第 ${round} 轮审核未通过：\n${fixes}`);
-            if (round < maxRounds) {
-              updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '指挥中' } });
-              putMessage(chat.id, { sender: 'antigravity', text: `@DSH [${jobId}] 进入第 ${round + 1} 轮返工。` });
-              await runBridge(run, ['repair', jobId, `第 ${round} 轮审核未通过，请逐项修复并重新验证：\n\n${fixes}`, ...(steps >= freshRepairStepThreshold ? ['--fresh'] : [])]);
-              run.jobId = jobId;
-              run.jobIds = [jobId];
-              await waitRepairStart(run, jobId, attempt);
-              continue;
-            }
-            await runTriPartyDeliberation(run, chat, tmpDir, taskGoal, taskDiff, failureHistory);
-            updateState(chat.id, { stage: 'rejected', running: false, agents: idleAgents() });
-            return;
-          }
-          return;
-        } catch (error) {
-          if (error.quotaExhausted && idx + 1 < availableOrder.length) {
-            const currTree = await captureTree(run, chat.projectDir, tmpDir);
-            lastDiff = await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-            handoffNote = buildHandoffPack('dsh', taskGoal, projectMap, lastDiff, error.message);
-            putMessage(chat.id, { sender: 'antigravity', text: `DSH 触发限额已进入冷却，携带交接包切换至 ${agentDisplay[availableOrder[idx + 1]]}。` });
-            continue;
-          }
-          throw error;
-        }
-      }
-
-      // Specialist execution: Antigravity (UI/prose) or Codex (rigor), or failover target
       try {
-        putMessage(chat.id, {
-          sender: 'antigravity',
-          text: `路由：${triage.reason}${redirected ? `（${agentDisplay[triage.primary]} 不可用/冷却中，切至 ${agentDisplay[executor]}）` : ''}`
-        });
-        let prevTree = baseTree;
-        let reviewedTree = baseTree;
-        let specialistSession = null;
-
-        for (let round = 1; round <= maxRounds; round++) {
-          run.round = round;
-          const workPrompt = round === 1
-            ? `${handoffNote ? `${handoffNote}\n\n` : ''}${taskGoal}\n\n编码要求：只做满足需求的最小实现；仅在边界做校验；不吞异常；不加未要求的备注、helper text、防御性套话或测试文件。\n${triage.matchedFiles.length ? `重点候选文件：${triage.matchedFiles.join(', ')}\n` : ''}${handoffNote ? '' : `\n${projectMap.card}`}`
-            : `第 ${round} 轮返工：请直接修复以下问题并重新验证，勿重做无关部分：\n\n${failureHistory.at(-1)}`;
-
-          const res = await executeDirectSpecialist(run, chat, executor, tmpDir, prevTree, workPrompt, triage.readOnly, round > 1 ? specialistSession : null);
-          specialistSession = res.sessionId;
-          const roundDiff = res.diff;
-          const taskDiff = round === 1 ? roundDiff : await collectRangeDiff(run, chat.projectDir, baseTree, res.currTree);
-          prevTree = res.currTree;
-          lastDiff = taskDiff;
-
-          const preIssues = await runPreCheck(run, chat.projectDir, taskGoal, taskDiff, roundDiff, triage.readOnly);
-          if (preIssues.length) {
-            const preReport = preIssues.map(item => `- ${item}`).join('\n');
-            failureHistory.push(`第 ${round} 轮本地预检未通过：\n${preReport}`);
-            putMessage(chat.id, { sender: 'antigravity', text: `本地预检未通过（第 ${round} 轮）：\n${preReport}` });
-            if (round < maxRounds) continue;
-            await runTriPartyDeliberation(run, chat, tmpDir, taskGoal, taskDiff, failureHistory);
-            updateState(chat.id, { stage: 'rejected', running: false, agents: idleAgents() });
-            return;
-          }
-
-          if (triage.reviewMode === 'precheck' || triage.readOnly) {
-            updateState(chat.id, { stage: 'done', running: false, agents: idleAgents() });
-            return;
-          }
-
-          const reviewDiff = reviewedTree === baseTree ? taskDiff : await collectRangeDiff(run, chat.projectDir, reviewedTree, res.currTree);
-          const { review } = await runBalancedReview(
-            run, chat, tmpDir, schemaFile, round, `${agentDisplay[executor]} 改动`, taskGoal, res.text.slice(0, 1200), reviewDiff, reviewSessions, executor
-          );
-          reviewedTree = res.currTree;
-          if (review.verdict === 'PASS') {
-            updateState(chat.id, { stage: 'done', running: false, agents: idleAgents() });
-            putMessage(chat.id, { sender: 'antigravity', text: `验收通过：${agentDisplay[executor]} 完成交付${round > 1 ? `（第 ${round} 轮）` : ''}。` });
-            return;
-          }
-          const fixes = (review.must_fix.length ? review.must_fix : review.issues).map(item => `- ${item}`).join('\n');
-          failureHistory.push(`第 ${round} 轮审核未通过：\n${fixes}`);
-          if (round < maxRounds) continue;
-          await runTriPartyDeliberation(run, chat, tmpDir, taskGoal, taskDiff, failureHistory);
-          updateState(chat.id, { stage: 'rejected', running: false, agents: idleAgents() });
-          return;
-        }
+        const worker = executor === 'dsh'
+          ? await createDshWorker(ctx, projectMap, handoffNote)
+          : createSpecialistWorker(ctx, executor, projectMap, handoffNote);
+        await runRounds(ctx, worker);
         return;
       } catch (error) {
-        if (error.quotaExhausted && idx + 1 < availableOrder.length) {
-          const currTree = await captureTree(run, chat.projectDir, tmpDir);
-          lastDiff = await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-          handoffNote = buildHandoffPack(executor, taskGoal, projectMap, lastDiff, error.message);
-          putMessage(chat.id, { sender: 'antigravity', text: `${agentDisplay[executor]} 触发 5h 限额已进入冷却，携带交接包自动切换至 ${agentDisplay[availableOrder[idx + 1]]}。` });
-          continue;
-        }
-        throw error;
+        if (!error.quotaExhausted || idx + 1 >= availableOrder.length) throw error;
+        if (run.activeMessageId) putMessage(chat.id, { id: run.activeMessageId, text: error.message, kind: 'error' });
+        run.activeMessageId = null;
+        const currTree = await captureTree(run, chat.projectDir, tmpDir);
+        const progress = await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
+        handoffNote = buildHandoffPack(executor, taskGoal, projectMap, progress, error.message);
+        putMessage(chat.id, { sender: 'antigravity', text: `${agentDisplay[executor]} 触发 5h 限额已进入冷却，携带交接包切换至 ${agentDisplay[availableOrder[idx + 1]]}。` });
       }
     }
   } catch (error) {
     console.error(`[pipeline ${chat.id}]`, error);
-    putMessage(chat.id, { sender: 'antigravity', text: error.message, kind: 'error' });
+    if (run.activeMessageId) putMessage(chat.id, { id: run.activeMessageId, text: error.message, kind: 'error' });
+    else putMessage(chat.id, { sender: 'antigravity', text: error.message, kind: 'error' });
     updateState(chat.id, { stage: run.stopped ? 'stopped' : 'error', running: false, agents: idleAgents() });
   } finally {
     runs.delete(chat.id);
@@ -1306,7 +1189,6 @@ async function pipeline(run, chat, prompt, taskGoal = prompt) {
 
 async function directPipeline(run, chat, agent, prompt, taskBody) {
   const tmpDir = `/tmp/direct-${agent}-${randomUUID()}`;
-  let activeMessageId = null;
   try {
     await mkdir(tmpDir);
     check(run);
@@ -1356,52 +1238,22 @@ async function directPipeline(run, chat, agent, prompt, taskBody) {
       return;
     }
 
-    if (agent === 'antigravity') {
-      updateState(chat.id, { stage: 'dispatch', agents: { ...idleAgents(), antigravity: '回复中' } });
-      const replying = putMessage(chat.id, { sender: 'antigravity', text: '正在回复', kind: 'antigravity-run', logs: '' });
-      activeMessageId = replying.id;
-      const prevConv = rotate ? null : (sessions.antigravity || null);
-      const bodyWithMap = prevConv ? taskBody : `${taskBody}\n\n${(await getProjectMap(run, chat.projectDir)).card}`;
-      const { text, conversationId } = await runAgy(run, chat, replying.id, bodyWithMap, { conversationId: prevConv });
-      const currTree = await captureTree(run, chat.projectDir, tmpDir);
-      const diff = await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-      putMessage(chat.id, { id: replying.id, text, ...(diff.fileCount > 0 ? { diff: diff.diff } : {}) });
-      activeMessageId = null;
-      updateState(chat.id, {
-        stage: 'done',
-        running: false,
-        agents: idleAgents(),
-        ...(conversationId ? { directSessions: { ...sessions, antigravity: conversationId, antigravityTurns: prevConv ? turns + 1 : 1 } } : {})
-      });
-      return;
-    }
-
-    updateState(chat.id, { stage: 'review', agents: { ...idleAgents(), codex: '回复中' } });
-    const replying = putMessage(chat.id, { sender: 'codex', text: '正在回复', kind: 'codex-run', logs: '' });
-    activeMessageId = replying.id;
-    run.reviewTail = '';
-    const replyFile = join(tmpDir, 'codex_reply.txt');
-    const prevSession = rotate ? null : (sessions.codex || null);
-    const promptBody = prevSession ? taskBody : `${taskBody}\n\n${(await getProjectMap(run, chat.projectDir)).card}`;
-    const baseArgs = ['exec', '-C', chat.projectDir, '-s', 'workspace-write', ...codexBaseConfig, '-c', `model_reasoning_effort="${defaultCodexEffort}"`];
-    const args = prevSession
-      ? [...baseArgs, 'resume', prevSession, '--json', '-o', replyFile, promptBody]
-      : [...baseArgs, '--json', '-o', replyFile, promptBody];
-
-    const { text: replyText, sessionId } = await runCodexJson(run, chat, replying.id, args, replyFile, '已生成回复');
-    const currTree = await captureTree(run, chat.projectDir, tmpDir);
-    const diff = await collectRangeDiff(run, chat.projectDir, baseTree, currTree);
-    putMessage(chat.id, { id: replying.id, text: replyText || '执行完成', ...(diff.fileCount > 0 ? { diff: diff.diff } : {}) });
-    activeMessageId = null;
+    const prevSession = rotate ? null : (sessions[agent] || null);
+    const body = prevSession ? taskBody : `${taskBody}\n\n${(await getProjectMap(run, chat.projectDir)).card}`;
+    const { sessionId } = await executeDirectSpecialist(run, chat, agent, tmpDir, baseTree, body, false, prevSession, {
+      stage: agent === 'antigravity' ? 'dispatch' : 'review',
+      state: '回复中',
+      pending: '正在回复'
+    });
     updateState(chat.id, {
       stage: 'done',
       running: false,
       agents: idleAgents(),
-      ...(sessionId ? { directSessions: { ...sessions, codex: sessionId, codexTurns: prevSession ? turns + 1 : 1 } } : {})
+      ...(sessionId ? { directSessions: { ...sessions, [agent]: sessionId, [`${agent}Turns`]: prevSession ? turns + 1 : 1 } } : {})
     });
   } catch (error) {
     console.error(`[direct ${agent} ${chat.id}]`, error);
-    if (activeMessageId) putMessage(chat.id, { id: activeMessageId, text: error.message, kind: 'error' });
+    if (run.activeMessageId) putMessage(chat.id, { id: run.activeMessageId, text: error.message, kind: 'error' });
     else putMessage(chat.id, { sender: agent, text: error.message, kind: 'error' });
     updateState(chat.id, { stage: run.stopped ? 'stopped' : 'error', running: false, agents: idleAgents() });
   } finally {

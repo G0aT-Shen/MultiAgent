@@ -26,7 +26,7 @@ function inline(text) {
   let safe = escape(text.replace(/\0/g, ''));
   safe = safe.replace(/`([^`]+)`/g, (_, code) => token(`<code>${code}</code>`));
   safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  safe = safe.replace(/@(所有人|All|DSH|Codex|Antigravity|Claude)(?![a-z0-9_])/gi, '<span class="mention">@$1</span>');
+  safe = safe.replace(/@(所有人|All|DSH|Codex|Antigravity)(?![a-z0-9_])/gi, '<span class="mention">@$1</span>');
   return safe.replace(/\0(\d+)\0/g, (_, index) => tokens[Number(index)]);
 }
 
@@ -149,13 +149,13 @@ function renderMessage(message) {
       const diff = message.diff.split('\n').map(line => `<span class="diff-line${line.startsWith('+') && !line.startsWith('+++') ? ' add' : line.startsWith('-') && !line.startsWith('---') ? ' remove' : /^(diff |index |@@|---|\+\+\+)/.test(line) ? ' meta' : ''}">${escape(line)}</span>`).join('');
       content += `<details class="run-details" data-section="diff"${open.diff ? ' open' : ''}><summary>git diff</summary><pre class="diff">${diff}</pre></details>`;
     }
-  } else if (['codex-review', 'claude-review', 'antigravity-review'].includes(message.kind) && message.logs !== undefined) {
+  } else if (message.kind?.endsWith('-review') && message.logs !== undefined) {
     const logOpen = open.logs ?? (active.running && active.stage === 'review');
     content += `<details class="run-details" data-section="logs"${logOpen ? ' open' : ''}><summary>审核日志</summary><pre class="terminal">${escape(message.logs || '')}</pre></details>`;
   }
   node.innerHTML = `${avatar(message.sender)}<div class="message-content"><div class="sender-name">${names[message.sender] || escape(message.sender)}</div><div class="bubble">${content}</div></div>`;
   const terminal = node.querySelector('.terminal');
-  const streaming = active.running && (['dsh-run', 'codex-run', 'antigravity-run'].includes(message.kind) || (message.kind === 'codex-review' && active.stage === 'review'));
+  const streaming = active.running && (['dsh-run', 'codex-run', 'antigravity-run'].includes(message.kind) || (message.kind?.endsWith('-review') && active.stage === 'review'));
   if (terminal) terminal.scrollTop = streaming ? terminal.scrollHeight : logScroll;
   return { node, fresh };
 }
@@ -260,7 +260,7 @@ $('#toggle-details').addEventListener('click', () => {
     $('#toggle-details').setAttribute('aria-expanded', String(!workspace.classList.contains('details-hidden')));
   }
 });
-$('#new-chat').addEventListener('click', () => { $('#dialog-error').textContent = ''; $('#new-dialog').showModal(); });
+$('#new-chat').addEventListener('click', () => { $('#dialog-error').textContent = ''; if (!$('#group-path').value && active?.projectDir) $('#group-path').value = active.projectDir; $('#new-dialog').showModal(); });
 $('#cancel-create').addEventListener('click', () => $('#new-dialog').close());
 $('#create-form').addEventListener('submit', async event => {
   event.preventDefault();
@@ -295,7 +295,7 @@ stream.addEventListener('message:log-append', event => {
   if (!terminal) return;
   if (prev.length + chunk.length <= 100000) terminal.append(chunk);
   else terminal.textContent = next;
-  const streaming = active.running && (['dsh-run', 'codex-run', 'antigravity-run'].includes(message.kind) || (message.kind === 'codex-review' && active.stage === 'review'));
+  const streaming = active.running && (['dsh-run', 'codex-run', 'antigravity-run'].includes(message.kind) || (message.kind?.endsWith('-review') && active.stage === 'review'));
   if (streaming) terminal.scrollTop = terminal.scrollHeight;
 });
 for (const type of ['chat:created', 'message:created', 'message:updated', 'chat:state']) {

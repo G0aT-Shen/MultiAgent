@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'no
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
 
 const dataDir = new URL('./.data/', import.meta.url);
 const legacyFile = new URL('chats.json', dataDir);
@@ -278,7 +279,7 @@ export function appendMessageLog(chatId, messageId, chunk) {
   events.emit('change', 'message:log-append', { chatId, messageId, chunk });
 }
 
-if (!chats.length) createChat('MultiAgent 协作群', '/Users/hanyangshen/Documents/MultiAgent');
+if (!chats.length) createChat('MultiAgent 协作群', fileURLToPath(new URL('.', import.meta.url)).replace(/\/$/, ''));
 for (const chat of chats) {
   chat.members = [...members];
   chat.agents = Object.fromEntries(members.map(name => [name, chat.agents?.[name] || '待命']));
