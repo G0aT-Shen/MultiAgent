@@ -7,7 +7,7 @@ import { startRun, stopAll, stopRun } from './pipeline.js';
 
 const publicDir = resolve(fileURLToPath(new URL('./public/', import.meta.url)));
 const clients = new Set();
-const stages = ['idle', 'dispatch', 'coding', 'review', 'done', 'stopped', 'error'];
+const stages = ['idle', 'dispatch', 'coding', 'review', 'done', 'rejected', 'stopped', 'error'];
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
 
 function reply(res, status, data) {

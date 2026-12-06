@@ -1,6 +1,7 @@
 const $ = selector => document.querySelector(selector);
-const names = { user: '我', antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude' };
-const initials = { user: '我', antigravity: 'A', codex: 'Cx', claude: 'Cl' };
+const activeMembers = ['user', 'antigravity', 'dsh', 'codex'];
+const names = { user: '我', antigravity: 'Antigravity', dsh: 'DSH', codex: 'Codex', claude: 'Claude' };
+const initials = { user: '我', antigravity: 'A', dsh: 'DS', codex: 'Cx', claude: 'Cl' };
 const steps = ['dispatch', 'coding', 'review', 'done'];
 let chats = [];
 let active = null;
@@ -24,7 +25,7 @@ function inline(text) {
   let safe = escape(text.replace(/\0/g, ''));
   safe = safe.replace(/`([^`]+)`/g, (_, code) => token(`<code>${code}</code>`));
   safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  safe = safe.replace(/@(Codex|Claude|Antigravity)\b/gi, '<span class="mention">@$1</span>');
+  safe = safe.replace(/@(DSH|Codex|Antigravity|Claude)\b/gi, '<span class="mention">@$1</span>');
   return safe.replace(/\0(\d+)\0/g, (_, index) => tokens[Number(index)]);
 }
 
@@ -92,13 +93,19 @@ function renderState() {
   $('#chat-title').innerHTML = `${escape(active.title)} <span>(4)</span>`;
   $('#project-path').textContent = active.projectDir;
   $('#project-path').title = active.projectDir;
-  $('#agent-pills').innerHTML = ['antigravity', 'codex', 'claude'].map(sender => {
+  $('#agent-pills').innerHTML = ['antigravity', 'dsh', 'codex'].map(sender => {
     const state = active.agents[sender];
     return `<div class="agent-pill${state !== '待命' ? ' busy' : ''}" title="${names[sender]} · ${escape(state)}"><i class="status-dot"></i>${names[sender]}<span class="pill-state">${escape(state)}</span></div>`;
   }).join('');
-  $('#members').innerHTML = Object.keys(names).map(sender => `<div class="member${active.agents[sender] !== '待命' ? ' busy' : ''}">${avatar(sender)}<div><div class="member-name">${names[sender]}</div><div class="member-state"><i class="status-dot"></i>${escape(active.agents[sender])}</div></div></div>`).join('');
-  const index = steps.indexOf(active.stage);
-  $('#pipeline').innerHTML = ['指挥', '编码', '审核', '验收'].map((label, i) => `<div class="step${i === index ? ' current' : i < index ? ' complete' : ''}"><div class="step-number">${i < index ? '✓' : i + 1}</div>${label}</div>`).join('');
+  $('#members').innerHTML = activeMembers.map(sender => `<div class="member${active.agents[sender] !== '待命' ? ' busy' : ''}">${avatar(sender)}<div><div class="member-name">${names[sender]}</div><div class="member-state"><i class="status-dot"></i>${escape(active.agents[sender] || '待命')}</div></div></div>`).join('');
+  const rejected = active.stage === 'rejected';
+  const index = rejected ? 3 : steps.indexOf(active.stage);
+  $('#pipeline').innerHTML = ['指挥', '编码', '审核', '验收'].map((label, i) => {
+    const failed = rejected && i === 3;
+    const stateClass = failed ? ' failed' : i === index ? ' current' : i < index ? ' complete' : '';
+    const mark = failed ? '!' : i < index ? '✓' : i + 1;
+    return `<div class="step${stateClass}"><div class="step-number">${mark}</div>${label}</div>`;
+  }).join('');
   $('#stop').hidden = !active.running;
   $('#send').disabled = active.running || sending || !$('#prompt').value.trim();
 }
@@ -112,17 +119,21 @@ function renderMessage(message) {
   node.className = `message ${message.sender}${message.kind === 'error' ? ' error' : ''}`;
   let content = message.verdict ? `<span class="verdict${message.verdict === 'FAIL' ? ' fail' : ''}">${escape(message.verdict)}</span>` : '';
   content += markdown(message.text);
-  if (message.kind === 'codex-run') {
+  if (message.kind === 'dsh-run' || message.kind === 'codex-run') {
     const logOpen = open.logs ?? (active.running && active.stage === 'coding');
     content += `<details class="run-details" data-section="logs"${logOpen ? ' open' : ''}><summary>终端日志</summary><pre class="terminal">${escape(message.logs || '')}</pre></details>`;
     if (message.diff !== undefined) {
       const diff = message.diff.split('\n').map(line => `<span class="diff-line${line.startsWith('+') && !line.startsWith('+++') ? ' add' : line.startsWith('-') && !line.startsWith('---') ? ' remove' : /^(diff |index |@@|---|\+\+\+)/.test(line) ? ' meta' : ''}">${escape(line)}</span>`).join('');
       content += `<details class="run-details" data-section="diff"${open.diff ? ' open' : ''}><summary>git diff</summary><pre class="diff">${diff}</pre></details>`;
     }
+  } else if ((message.kind === 'codex-review' || message.kind === 'claude-review') && message.logs !== undefined) {
+    const logOpen = open.logs ?? (active.running && active.stage === 'review');
+    content += `<details class="run-details" data-section="logs"${logOpen ? ' open' : ''}><summary>审核日志</summary><pre class="terminal">${escape(message.logs || '')}</pre></details>`;
   }
-  node.innerHTML = `${avatar(message.sender)}<div class="message-content"><div class="sender-name">${names[message.sender]}</div><div class="bubble">${content}</div></div>`;
+  node.innerHTML = `${avatar(message.sender)}<div class="message-content"><div class="sender-name">${names[message.sender] || escape(message.sender)}</div><div class="bubble">${content}</div></div>`;
   const terminal = node.querySelector('.terminal');
-  if (terminal) terminal.scrollTop = active.running && active.stage === 'coding' ? terminal.scrollHeight : logScroll;
+  const streaming = active.running && (((message.kind === 'dsh-run' || message.kind === 'codex-run') && active.stage === 'coding') || (message.kind === 'codex-review' && active.stage === 'review'));
+  if (terminal) terminal.scrollTop = streaming ? terminal.scrollHeight : logScroll;
   return { node, fresh };
 }
 
@@ -137,7 +148,7 @@ function appendMessage(message, previous) {
   const { node } = renderMessage(message);
   container.append(node);
   const terminal = node.querySelector('.terminal');
-  if (terminal && active.running && active.stage === 'coding') terminal.scrollTop = terminal.scrollHeight;
+  if (terminal && active.running && (active.stage === 'coding' || active.stage === 'review')) terminal.scrollTop = terminal.scrollHeight;
 }
 
 async function selectChat(id) {

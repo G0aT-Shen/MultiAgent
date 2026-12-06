@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 const dataDir = new URL('./.data/', import.meta.url);
 const dataFile = new URL('chats.json', dataDir);
 export const events = new EventEmitter();
-export const members = ['user', 'antigravity', 'codex', 'claude'];
+export const members = ['user', 'antigravity', 'dsh', 'codex'];
 export const idleAgents = () => Object.fromEntries(members.map(name => [name, '待命']));
 mkdirSync(dataDir, { recursive: true });
 let chats;
@@ -73,6 +73,8 @@ export function putMessage(chatId, input) {
 
 if (!chats.length) createChat('MultiAgent 协作群', '/Users/hanyangshen/Documents/MultiAgent');
 for (const chat of chats) {
+  chat.members = [...members];
+  chat.agents = Object.fromEntries(members.map(name => [name, chat.agents?.[name] || '待命']));
   if (chat.running) {
     putMessage(chat.id, { sender: 'antigravity', text: '服务重启，任务已中断。', kind: 'error' });
     updateState(chat.id, { running: false, stage: 'error', agents: idleAgents() });
