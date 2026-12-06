@@ -21,20 +21,21 @@
     </aside>
     <main class="conversation">
       <header class="chat-header">
-        <div class="chat-heading"><h1 id="chat-title">MultiAgent 协作群 <span>(3)</span></h1><div id="project-path" class="project-path"></div></div>
+        <div class="chat-heading"><h1 id="chat-title">MultiAgent 协作群 <span>(4)</span></h1><div id="project-path" class="project-path"></div></div>
         <div id="agent-pills" class="agent-pills"></div>
         <button id="toggle-details" class="icon-button" aria-label="切换群详情" aria-expanded="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
       </header>
       <section id="messages" class="messages" aria-label="聊天消息" aria-live="polite"></section>
       <form id="composer" class="composer">
+        <div id="mention-menu" role="listbox" aria-label="提及成员" hidden></div>
         <textarea id="prompt" aria-label="消息" spellcheck="false"></textarea>
-        <div class="composer-actions"><span id="error" role="alert"></span><button id="stop" class="stop-button" type="button" hidden>停止</button><button id="send" class="send-button" type="submit">发送</button></div>
+        <div class="composer-actions"><button id="mention-toggle" class="mention-button" type="button" aria-label="提及成员">@</button><span id="error" role="alert"></span><button id="stop" class="stop-button" type="button" hidden>停止</button><button id="send" class="send-button" type="submit">发送</button></div>
       </form>
     </main>
     <aside id="details" class="details">
       <div class="details-heading">协作链路</div>
       <div id="pipeline" class="pipeline"></div>
-      <div class="members-heading">群成员 <span id="member-count">3</span></div>
+      <div class="members-heading">群成员 <span id="member-count">4</span></div>
       <div id="members" class="members"></div>
     </aside>
   </div>

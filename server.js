@@ -2,8 +2,8 @@ import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { isAbsolute, resolve, sep, extname } from 'node:path';
-import { createChat, events, getChat, members, putMessage, summaries } from './store.js';
-import { startRun, stopAll, stopRun } from './pipeline.js';
+import { clearCooldown, createChat, events, flushStore, getChat, getQuotaSnapshot, members, putMessage, quotaAgents, setCooldown, summaries } from './store.js';
+import { parseMentionIntent, queryMentions, startDirectRun, startRun, stopAll, stopRun } from './pipeline.js';
 
 const publicDir = resolve(fileURLToPath(new URL('./public/', import.meta.url)));
 const clients = new Set();
@@ -49,6 +49,20 @@ async function handle(req, res) {
     req.on('close', () => clients.delete(res));
     return;
   }
+  if (url.pathname === '/api/quota') {
+    if (req.method === 'GET') return reply(res, 200, getQuotaSnapshot());
+    throw invalid('方法不支持', 405);
+  }
+  const quotaMatch = url.pathname.match(/^\/api\/quota\/([^/]+)$/);
+  if (quotaMatch) {
+    if (req.method !== 'POST') throw invalid('方法不支持', 405);
+    const agent = quotaMatch[1];
+    if (!quotaAgents.includes(agent)) throw invalid('成员无效', 404);
+    const data = await body(req);
+    if (typeof data.cooled !== 'boolean') throw invalid('cooled 无效');
+    const result = data.cooled ? setCooldown(agent, data.minutes ?? 60, '手动冷却') : clearCooldown(agent);
+    return reply(res, 200, result);
+  }
   if (url.pathname === '/api/chats') {
     if (req.method === 'GET') return reply(res, 200, summaries());
     if (req.method === 'POST') {
@@ -75,8 +89,17 @@ async function handle(req, res) {
     if (action === 'run') {
       const data = await body(req);
       const prompt = textField(data.prompt, '消息');
-      if (!startRun(id, prompt)) throw invalid('当前群正在运行', 409);
-      return reply(res, 202, { chatId: id, running: true });
+      const intent = parseMentionIntent(prompt);
+      if (intent.mode === 'status') {
+        void queryMentions(id, prompt, intent.targets).catch(error => console.error(`[mentions ${id}]`, error));
+        return reply(res, 202, { chatId: id, mode: 'mention', targets: intent.targets, running: chat.running });
+      }
+      if (intent.mode === 'direct') {
+        if (!startDirectRun(id, intent.agent, prompt, intent.body)) throw invalid('当前群正在运行', 409);
+        return reply(res, 202, { chatId: id, mode: 'direct', agent: intent.agent, running: true });
+      }
+      if (!startRun(id, prompt, intent.body || prompt)) throw invalid('当前群正在运行', 409);
+      return reply(res, 202, { chatId: id, mode: 'pipeline', running: true });
     }
     const data = await body(req);
     const existing = typeof data.id === 'string' && chat.messages.find(item => item.id === data.id);
@@ -135,6 +158,7 @@ server.listen(Number(process.env.PORT || 4310), '127.0.0.1', () => console.log(`
 async function shutdown() {
   server.close();
   await stopAll();
+  await flushStore();
   clearInterval(heartbeat);
   for (const client of clients) client.end();
   server.closeIdleConnections();
