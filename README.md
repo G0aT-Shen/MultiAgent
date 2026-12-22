@@ -1,5 +1,7 @@
 # MultiAgent Console
 
+使用 Orca 时，请看 [MultiAgent 侧栏和 Graphite 主题](ORCA.md)。Orca 插件 v0.1 支持自动选人和单人直达，DSH 使用 Orca 原生会话。下文介绍独立 Web 控制台。
+
 本地多智能体协作控制台，编排 **Antigravity**、**DSH** 与 **Codex** 三个本地 Agent。核心架构为「零 Token 分诊、默认单挑、按需协同、最小增量交接、2 轮返工硬熔断」，避免简单任务串行过三道手带来的沟通税与额度浪费。
 
 ## 架构概览

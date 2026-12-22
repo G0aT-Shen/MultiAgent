@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 2,
+  "id": "multiagent-graphite",
+  "name": "MultiAgent Graphite",
+  "version": "0.1.0",
+  "description": "浅色与深色双主题，低对比度分隔线、灰阶侧栏和清晰的代码变更。",
+  "engines": { "orca": ">=1.4.318" },
+  "execution": "data",
+  "contributes": {
+    "themes": [
+      { "id": "graphite-light", "title": "Graphite Light", "path": "light.json" },
+      { "id": "graphite-dark", "title": "Graphite Dark", "path": "dark.json" }
+    ]
+  }
+}

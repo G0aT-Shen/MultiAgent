@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 2,
+  "id": "multiagent",
+  "name": "MultiAgent",
+  "description": "按任务和可用成员本地分诊，在当前 Git 工作区启动一个 Orca 原生聊天，并跟踪回执。",
+  "version": "0.1.0",
+  "execution": "trusted-worker",
+  "engines": { "orca": ">=1.4.318" },
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "contributes": {
+    "panels": [
+      { "id": "dispatch", "title": "MultiAgent", "entry": "panel.html", "ui": "html", "whenHidden": "keep", "icon": "layers" }
+    ],
+    "statusBarItems": [
+      { "id": "progress", "text": "MultiAgent", "icon": "bot", "tooltip": "在右侧 MultiAgent 面板派工" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "storage:own" }
+  ]
+}
