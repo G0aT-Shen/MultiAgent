@@ -8,57 +8,110 @@
 </head>
 <body>
   <header>
-    <svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
     <strong id="project">当前项目</strong>
     <span id="branch"></span>
-    <button id="refresh" class="icon" title="刷新工作区和成员" aria-label="刷新工作区和成员">
-      <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>
+    <button id="refresh" class="icon" title="刷新" aria-label="刷新工作区和成员">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>
     </button>
   </header>
   <main>
     <div id="empty" hidden>
-      <div class="art"><svg viewBox="0 0 32 32"><path d="m5 9 8 7-8 7m12 0h10"/></svg></div>
+      <div class="art"><svg aria-hidden="true" viewBox="0 0 32 32"><path d="m5 9 8 7-8 7m12 0h10"/></svg></div>
       <h1>从哪里开始？</h1>
-      <p>按任务自动选择一位成员，<br>也可以直接点名。</p>
       <div class="starters">
-        <button data-start="排查一下这个问题，"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>排查代码问题</button>
-        <button data-start="批量处理以下文件，"><svg viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h10"/></svg>批量处理文件</button>
-        <button data-start="调整界面布局，"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M10 9v11"/></svg>调整界面布局</button>
+        <button type="button" data-start="排查一下这个问题，"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>排查代码问题</button>
+        <button type="button" data-start="批量处理以下文件，"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h10"/></svg>批量处理文件</button>
+        <button type="button" data-start="调整界面布局，"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M10 9v11"/></svg>调整界面布局</button>
       </div>
     </div>
     <section hidden id="task">
       <div id="question" hidden></div>
       <div class="meta"><strong id="agent"></strong><span id="status" role="status"></span><time></time></div>
       <div id="answer"></div>
+      <div id="collab" hidden>
+        <div class="collab-bar">
+          <span id="collab-stage"></span>
+          <span id="collab-round"></span>
+        </div>
+        <div class="collab-flow" id="collab-flow" aria-label="协作分工">
+          <span data-role="antigravity">Antigravity</span>
+          <span class="arrow" aria-hidden="true">→</span>
+          <span data-role="dsh">DSH</span>
+          <span class="arrow" aria-hidden="true">→</span>
+          <span data-role="codex">Codex</span>
+        </div>
+        <div class="collab-block" id="collab-goal-wrap" hidden>
+          <div class="block-label">目标</div>
+          <div id="collab-goal"></div>
+        </div>
+        <div class="collab-block" id="collab-scope-wrap" hidden>
+          <div class="block-label">范围</div>
+          <div class="path-list" id="collab-scope"></div>
+        </div>
+        <div class="collab-block" id="collab-changed-wrap" hidden>
+          <div class="block-label">改动</div>
+          <div class="path-list" id="collab-changed"></div>
+        </div>
+        <div class="collab-block" id="collab-verdict-wrap" hidden>
+          <div class="verdict-head">
+            <span class="block-label" id="collab-verdict-label">验收</span>
+            <span id="collab-verdict"></span>
+          </div>
+          <div id="collab-summary" hidden></div>
+          <div class="sub-block" id="collab-evidence-wrap" hidden>
+            <div class="block-label">证据</div>
+            <div id="collab-evidence"></div>
+          </div>
+          <div class="sub-block" id="collab-findings-wrap" hidden>
+            <div class="block-label">未通过项</div>
+            <ul id="collab-findings"></ul>
+          </div>
+        </div>
+        <div id="collab-wait" hidden></div>
+      </div>
+      <div id="reconcile" hidden>
+        <div class="block-label" id="reconcile-title"></div>
+        <div id="reconcile-reason"></div>
+        <button type="button" id="release" hidden>解除占用</button>
+      </div>
       <div class="actions">
-        <button id="diff" title="打开当前工作区全部未提交的差异"><svg viewBox="0 0 24 24"><path d="M4 6h7M7.5 2.5v7M13 18h7M4 20 20 4"/></svg>查看改动</button>
-        <button id="receipt" aria-expanded="false">回执</button>
+        <button type="button" id="diff"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h7M7.5 2.5v7M13 18h7M4 20 20 4"/></svg>查看改动</button>
+        <button type="button" id="receipt" aria-expanded="false">回执</button>
       </div>
       <div hidden id="details"></div>
-      <div id="reconcile" hidden>
-        <p>先在原生聊天中确认任务已经停止。解除占用不会停止会话。</p>
-        <button id="release">手动解除占用</button>
-      </div>
     </section>
   </main>
   <footer>
     <div id="error" role="alert" hidden></div>
+    <div class="compose-head">
+      <div class="mode-switch" role="group" aria-label="派工模式">
+        <button type="button" data-mode="single" aria-pressed="true">单人</button>
+        <button type="button" data-mode="collab" aria-pressed="false">协作</button>
+      </div>
+      <span class="shortcut">⌘ Enter</span>
+    </div>
     <div id="suggestion" aria-live="polite">正在读取工作区…</div>
     <form id="compose">
       <textarea rows="2" aria-label="新任务" placeholder="描述任务，或用 @ 指定成员" spellcheck="false"></textarea>
+      <div class="mentions" id="mentions">
+        <button type="button" data-mention="antigravity">@antigravity</button>
+        <button type="button" data-mention="dsh">@dsh</button>
+        <button type="button" data-mention="codex">@codex</button>
+      </div>
       <div class="toolbar">
-        <label>
-          <svg viewBox="0 0 24 24"><path d="m12 3 2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4z"/></svg>
+        <label id="picker-wrap">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4z"/></svg>
           <span id="chosen">自动选择</span>
-          <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
           <select aria-label="执行成员"><option value="auto">自动选择</option></select>
         </label>
-        <button id="send" type="submit" aria-label="发送任务" title="发送任务 (⌘ Enter)" disabled>
-          <svg viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+        <span id="collab-steps" hidden>规划 · 开发 · 验收</span>
+        <button id="send" type="submit" aria-label="发送任务" title="⌘ Enter" disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
         </button>
       </div>
     </form>
-    <div class="hint"><span>新建原生聊天</span><span>⌘ Enter 发送</span></div>
   </footer>
   <script type="module" src="panel.ts"></script>
 </body>
