@@ -53,6 +53,17 @@
           <div class="block-label">改动</div>
           <div class="path-list" id="collab-changed"></div>
         </div>
+        <div class="collab-block" id="collab-shards-wrap" hidden>
+          <div class="block-label">分片</div>
+          <div class="path-list" id="collab-shards"></div>
+        </div>
+        <div class="collab-block" id="collab-browser-wrap" hidden>
+          <div class="verdict-head">
+            <span class="block-label">UI 预览</span>
+            <span id="collab-browser-badge"></span>
+          </div>
+          <div id="collab-browser-summary"></div>
+        </div>
         <div class="collab-block" id="collab-verdict-wrap" hidden>
           <div class="verdict-head">
             <span class="block-label" id="collab-verdict-label">验收</span>
@@ -73,13 +84,24 @@
       <div id="reconcile" hidden>
         <div class="block-label" id="reconcile-title"></div>
         <div id="reconcile-reason"></div>
-        <button type="button" id="release" hidden>解除占用</button>
+        <div class="reconcile-actions">
+          <button type="button" id="fallback-review" hidden>改用 Antigravity 降级验收</button>
+          <button type="button" id="release" hidden>解除占用</button>
+        </div>
+      </div>
+      <div class="post-pass" id="post-pass" hidden>
+        <button type="button" id="apply-worktree" hidden>应用改动</button>
+        <button type="button" id="discard-worktree" hidden>清理子树</button>
+        <button type="button" id="prefill-commit" hidden>拟定提交</button>
       </div>
       <div class="actions">
         <button type="button" id="diff"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h7M7.5 2.5v7M13 18h7M4 20 20 4"/></svg>查看改动</button>
         <button type="button" id="receipt" aria-expanded="false">回执</button>
+        <button type="button" id="export-audit">导出</button>
+        <button type="button" id="history-toggle" aria-expanded="false" hidden>历史</button>
       </div>
       <div hidden id="details"></div>
+      <div hidden id="history-list" class="history-list"></div>
     </section>
   </main>
   <footer>
@@ -98,6 +120,18 @@
         <button type="button" data-mention="antigravity">@antigravity</button>
         <button type="button" data-mention="dsh">@dsh</button>
         <button type="button" data-mention="codex">@codex</button>
+      </div>
+      <div class="mentions" id="collab-opts" hidden>
+        <button type="button" data-opt="worktree" aria-pressed="false">隔离子树</button>
+        <button type="button" data-opt="fast" aria-pressed="false">快速通道</button>
+        <button type="button" data-opt="preview" aria-pressed="false">UI 预览</button>
+      </div>
+      <div class="opt-inputs" id="fast-fields" hidden>
+        <input id="fast-paths" type="text" placeholder="允许路径，如 src/, tests/" autocomplete="off" spellcheck="false">
+        <input id="fast-cmd" type="text" placeholder="测试命令，如 npm test" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="opt-inputs" id="preview-field" hidden>
+        <input id="preview-url" type="text" placeholder="http://127.0.0.1:3000" autocomplete="off" spellcheck="false">
       </div>
       <div class="toolbar">
         <label id="picker-wrap">

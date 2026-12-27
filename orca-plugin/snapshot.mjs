@@ -34,7 +34,7 @@ function stripRootPrefix(absPath, root) {
   return null
 }
 
-async function symlinkEscapes(worktreePath, realRoot, relPath) {
+export async function symlinkEscapes(worktreePath, realRoot, relPath) {
   const rawRoot = resolve(worktreePath)
   let current = realRoot
   const pending = relPath.split('/').filter(Boolean)
