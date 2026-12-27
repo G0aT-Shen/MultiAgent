@@ -1,18 +1,45 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
-import { homedir } from 'node:os'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { delimiter, dirname, join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { codexFlags, reviewEffort } from './policy.ts'
 
 const execute = promisify(execFile)
 const cli = ['/Applications/Orca.app/Contents/Resources/bin/orca',
   join(homedir(), 'Applications/Orca.app/Contents/Resources/bin/orca')].find(p => existsSync(p)) || 'orca'
+const codexCandidates = [
+  join(homedir(), 'Desktop/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'),
+  '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+  join(homedir(), 'Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'),
+  join(homedir(), '.local/bin/codex'),
+  '/opt/homebrew/bin/codex',
+  '/usr/local/bin/codex'
+]
+
+function reviewEnv() {
+  const existing = (process.env.PATH || '').split(delimiter).filter(Boolean)
+  const extras = [dirname(process.execPath), join(homedir(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin']
+    .filter(p => p && !existing.includes(p))
+  return { ...process.env, PATH: [...existing, ...extras].join(delimiter) }
+}
+
+// Orca's CLI parser treats values starting with "--" after "--text" as separate flags.
+export function formatOrcaArgs(args) {
+  const out = []
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--text' && i + 1 < args.length) out.push('--text=' + args[++i])
+    else out.push(args[i])
+  }
+  return out
+}
 
 // Never interpolate a shell command or expose raw process errors containing the prompt.
 export async function call(...args) {
   let stdout
   try {
-    const result = await execute(cli, [...args, '--environment', 'local', '--json'], {
+    const result = await execute(cli, [...formatOrcaArgs(args), '--environment', 'local', '--json'], {
       cwd: homedir(), timeout: 45000, maxBuffer: 2 * 1024 * 1024
     })
     stdout = result.stdout
@@ -26,4 +53,62 @@ export async function call(...args) {
     throw new Error('Orca ' + args[0] + ' ' + args[1] + ' · ' + (payload.error?.code || '未成功'))
   }
   return payload.result
+}
+
+function runBoundedProcess(bin, args, timeoutMs, env) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(bin, args, { env, stdio: ['pipe', 'ignore', 'ignore'] })
+    let settled = false, timedOut = false, killTimer
+    const finish = error => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(killTimer)
+      if (error) reject(error)
+      else resolvePromise()
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGTERM')
+      killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }, 2000)
+      killTimer.unref?.()
+    }, timeoutMs)
+    timer.unref?.()
+    child.on('error', error => {
+      if (['ENOENT', 'EACCES', 'ENOTDIR'].includes(error.code)) {
+        finish(Object.assign(new Error('Codex 只读验收器不可用，请检查 CODEX_BIN。'), { code: 'codex_unavailable' }))
+      } else {
+        finish(new Error('Codex 只读验收进程失败。'))
+      }
+    })
+    child.on('close', (code, signal) => {
+      if (timedOut) finish(new Error('Codex 只读验收超时。'))
+      else if (code !== 0 || signal) finish(new Error('Codex 只读验收进程失败。'))
+      else finish()
+    })
+    // Codex appends piped stdin to the prompt and waits for EOF.
+    child.stdin?.end()
+  })
+}
+
+export async function runCodexReadOnlyReview({ worktreePath, prompt, schema, timeoutMs = 600000 }) {
+  const bin = process.env.CODEX_BIN || codexCandidates.find(p => existsSync(p)) || 'codex'
+  const temp = await mkdtemp(join(tmpdir(), 'multiagent-review-'))
+  const schemaFile = join(temp, 'schema.json'), outFile = join(temp, 'verdict.json')
+  try {
+    await writeFile(schemaFile, JSON.stringify(schema))
+    const safePrompt = prompt.startsWith('-') ? '\n' + prompt : prompt
+    await runBoundedProcess(bin, ['exec', '-s', 'read-only', '-C', worktreePath, '--ephemeral',
+      ...codexFlags(reviewEffort), '--output-schema', schemaFile, '-o', outFile, safePrompt],
+      timeoutMs, reviewEnv())
+    try {
+      return JSON.parse(await readFile(outFile, 'utf8'))
+    } catch {
+      throw new Error('验收证据缺失或结果无法核验。')
+    }
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
 }
