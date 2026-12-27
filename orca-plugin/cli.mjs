@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { delimiter, dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { codexFlags, reviewEffort } from './policy.ts'
+import { isQuotaError } from './memory.mjs'
 
 const execute = promisify(execFile)
 const cli = ['/Applications/Orca.app/Contents/Resources/bin/orca',
@@ -18,7 +19,7 @@ const codexCandidates = [
   '/usr/local/bin/codex'
 ]
 
-function reviewEnv() {
+export function reviewEnv() {
   const existing = (process.env.PATH || '').split(delimiter).filter(Boolean)
   const extras = [dirname(process.execPath), join(homedir(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin']
     .filter(p => p && !existing.includes(p))
@@ -38,8 +39,9 @@ export function formatOrcaArgs(args) {
 // Never interpolate a shell command or expose raw process errors containing the prompt.
 export async function call(...args) {
   let stdout
+  const envArgs = args[0] === 'account' ? [] : ['--environment', 'local']
   try {
-    const result = await execute(cli, [...formatOrcaArgs(args), '--environment', 'local', '--json'], {
+    const result = await execute(cli, [...formatOrcaArgs(args), ...envArgs, '--json'], {
       cwd: homedir(), timeout: 45000, maxBuffer: 2 * 1024 * 1024
     })
     stdout = result.stdout
@@ -57,8 +59,12 @@ export async function call(...args) {
 
 function runBoundedProcess(bin, args, timeoutMs, env) {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(bin, args, { env, stdio: ['pipe', 'ignore', 'ignore'] })
-    let settled = false, timedOut = false, killTimer
+    const child = spawn(bin, args, { env, stdio: ['pipe', 'ignore', 'pipe'] })
+    let settled = false, timedOut = false, killTimer, stderrText = ''
+    child.stderr?.on('data', chunk => {
+      stderrText += chunk.toString('utf8')
+      if (stderrText.length > 4096) stderrText = stderrText.slice(-4096)
+    })
     const finish = error => {
       if (settled) return
       settled = true
@@ -85,8 +91,13 @@ function runBoundedProcess(bin, args, timeoutMs, env) {
     })
     child.on('close', (code, signal) => {
       if (timedOut) finish(new Error('Codex 只读验收超时。'))
-      else if (code !== 0 || signal) finish(new Error('Codex 只读验收进程失败。'))
-      else finish()
+      else if (code !== 0 || signal) {
+        if (isQuotaError(stderrText)) {
+          finish(Object.assign(new Error('Codex 账号额度受限。'), { code: 'codex_quota_exceeded' }))
+        } else {
+          finish(new Error('Codex 只读验收进程失败。'))
+        }
+      } else finish()
     })
     // Codex appends piped stdin to the prompt and waits for EOF.
     child.stdin?.end()

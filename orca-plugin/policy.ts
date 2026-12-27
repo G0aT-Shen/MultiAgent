@@ -115,24 +115,75 @@ export function routeCollab(raw: string, installed: string[]): Route {
   return { agent: 'antigravity', reason: 'Antigravity 规划 → DSH 开发 → Codex 只读验收' }
 }
 
-export function routeDecision(raw: string, installed: string[]): Route {
+export function routeDecision(raw: string, installed: string[], developer: Agent = 'dsh', fallbackVerifier = false): Route {
   if (!raw.trim() || raw.length > maxLength || raw.includes('\0')) {
     return { error: '请输入 1 到 8000 个字符的裁决意见。' }
   }
   if (findMentions(raw).length) {
     return { error: '协作模式固定按 Antigravity → DSH → Codex 分工，点名请切回单人模式' }
   }
-  const missing = (['dsh', 'codex'] as Agent[]).filter(id => !installed.includes(id)).map(id => names[id])
+  const verifier: Agent = fallbackVerifier ? 'antigravity' : 'codex'
+  if (developer === verifier) return { error: '开发与验收成员不能相同。' }
+  const required = [...new Set<Agent>([developer, verifier])]
+  const missing = required.filter(id => !installed.includes(id)).map(id => names[id])
   if (missing.length) return { error: '定向返工缺少成员 ' + missing.join('、') + '。' }
-  return { agent: 'dsh', reason: 'DSH 定向返工 → Codex 只读验收' }
+  return { agent: developer, reason: `${names[developer]} 定向返工 → ${fallbackVerifier ? 'Antigravity 降级验收' : 'Codex 只读验收'}` }
+}
+
+export function routeFastTrack(
+  raw: string, installed: string[], hasPlanSource: boolean, developer: Agent = 'dsh', fallbackVerifier = false
+): Route {
+  if (!raw.trim() || raw.length > maxLength || raw.includes('\0')) {
+    return { error: '请输入 1 到 8000 个字符的任务。' }
+  }
+  if (findMentions(raw).length) {
+    return { error: '协作模式不支持点名，请切回单人模式' }
+  }
+  if (!hasPlanSource) {
+    return { error: '快速通道需要先完成一次标准规划，或填写允许路径与测试命令。' }
+  }
+  const verifier: Agent = fallbackVerifier ? 'antigravity' : 'codex'
+  if (developer === verifier) return { error: '开发与验收成员不能相同。' }
+  const required = [...new Set<Agent>([developer, verifier])]
+  const missing = required.filter(id => !installed.includes(id)).map(id => names[id])
+  if (missing.length) return { error: '快速通道缺少成员 ' + missing.join('、') + '。' }
+  return {
+    agent: developer,
+    reason: `${names[developer]} 快速开发 → ${fallbackVerifier ? 'Antigravity 降级验收' : 'Codex 只读验收'}`
+  }
 }
 
 export type Mode = 'single' | 'collab'
 export type CollabStage = 'planning' | 'developing' | 'reviewing' | 'reworking' | 'done' | 'suspended'
-export type SuspendedCode = 'rework_limit' | 'final_limit'
+export type SuspendedCode = 'rework_limit' | 'final_limit' | 'verifier_unavailable'
+export type IsolationMode = 'inplace' | 'worktree'
+export type VerifierMode = 'codex-sandbox' | 'antigravity-fallback'
 export type Role = 'antigravity' | 'dsh' | 'codex'
+export interface CollabShard {
+  id: string; goal: string; allowedPaths: string[]; acceptanceCriteria: string[]
+}
+export interface ShardStatus {
+  id: string; status: 'running' | 'done' | 'failed'; changedFiles: string[]; summary: string
+}
+export interface BrowserCheck {
+  url: string; ok: boolean; title: string; hasErrorOverlay: boolean; summary: string
+}
+export interface IsolatedWorktree {
+  id: string; branch: string; baseHead?: string; path?: string; verifiedDigest?: string
+  applied?: boolean; cleaned?: boolean
+}
+export interface ProjectFingerprint {
+  testCommand: string; allowedPaths: string[]; previewUrl?: string; updatedAt: number
+}
+export interface HistoryItem {
+  id: string; mode: Mode; agent: Agent; branch: string; state: keyof typeof labels
+  stage: CollabStage | null; round: number; createdAt: number; updatedAt: number
+  goal: string; changedFiles: string[]; testCommand: string; verdict: 'PASS' | 'FAIL' | null
+  verifierMode: VerifierMode | null; isolation: IsolationMode | null; isolatedApplied: boolean; note: string
+}
 export interface CollabPlan {
   goal: string; allowedPaths: string[]; acceptanceCriteria: string[]; testCommand: string
+  previewUrl?: string; shards?: CollabShard[]
 }
 export interface CollabVerdict {
   taskId?: string; round: number; verdict: 'PASS' | 'FAIL'; summary: string
@@ -145,11 +196,16 @@ export interface CollabStep {
   sessionId: string | null; requestId: string | null; intentId: string | null
   status: 'sending' | 'running' | 'done' | 'failed' | 'uncertain'
   startedAt: number; finishedAt: number | null; summary: string
+  reusedSession?: boolean; turnIndex?: number; rolledOver?: boolean; accountRotated?: string
 }
 export interface CollabState {
   stage: CollabStage; currentRole: Role | null; round: number; maxRounds: number
   plan: CollabPlan | null; changedFiles: string[]; lastVerdict: CollabVerdict | null
   suspendedReason: string | null; suspendedCode?: SuspendedCode | null; adjudicated?: boolean
+  isolation?: IsolationMode; verifierMode?: VerifierMode; reuseSession?: boolean
+  fastTrack?: boolean; developerRole?: Role
+  browserCheck?: BrowserCheck | null; isolatedWorktree?: IsolatedWorktree | null
+  shardStatuses?: ShardStatus[]; accountRotations?: number
   steps: CollabStep[]
 }
 export const stageLabels: Record<CollabStage, string> = {
@@ -169,10 +225,17 @@ export type Job = {
 }
 export type Workspace = {
   id: string; instance: string; name: string; branch: string; available: Agent[]; rev?: number; job?: Job
+  fingerprint?: ProjectFingerprint | null; history?: HistoryItem[]
 }
 export const busy = (job?: Job) => !!job && !['done', 'failed', 'released'].includes(job.state)
 export const canAdjudicate = (ws?: Pick<Workspace, 'instance' | 'branch'>, job?: Job) =>
   !!ws && !!job && job.state === 'suspended' && job.collab?.stage === 'suspended' &&
   job.collab.suspendedCode === 'rework_limit' && !job.collab.adjudicated &&
   job.collab.round === 3 && !!job.collab.plan &&
+  (!job.instance || (job.instance === ws.instance && job.branch === ws.branch))
+export const canAuthorizeFallback = (ws?: Pick<Workspace, 'instance' | 'branch' | 'available'>, job?: Job) =>
+  !!ws && !!job && job.state === 'suspended' && job.collab?.stage === 'suspended' &&
+  job.collab.suspendedCode === 'verifier_unavailable' && !!job.collab.plan &&
+  job.collab.developerRole !== 'antigravity' &&
+  ws.available.includes('antigravity') &&
   (!job.instance || (job.instance === ws.instance && job.branch === ws.branch))

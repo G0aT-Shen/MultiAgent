@@ -87,3 +87,18 @@ orca plugin list --json
   - 实测项：真实 Git 仓库/索引/分支引用/多级符号链接快照守卫；真实 `runCodexReadOnlyReview` 子进程参数、Schema 落盘清理与 `node --test` 执行；50 项单测与 7 项 CLI/TS 门禁；6 轮真实只读 Codex 审查探针。
   - 模拟/受限项：本机 Orca 桌面端 `runtime.state: "not_running"` 且为保留 v0.1 现场未覆盖全局 `0.1.0` 插件，故本轮隔离靶场中 Orca 原生会话调用由内存 mock 模拟；因 Codex 账号于 `14:27 PST` 触达额度上限，隔离靶场验收子进程通过 `CODEX_BIN` 运行真实只读检查脚本（执行真实 `git status` + `node --test` + 校验 13 字段 Schema）替代在线 LLM 推理，第 6 轮最终零缺陷复审摘要待账号额度恢复（`16:50 PST` 后）可补跑一次确认。
 - 未执行 `git commit` / `merge` / `push`，主工作树 `/Users/hanyangshen/Documents/MultiAgent` 与 `bubble-sort.js` 保持原样。
+
+## v0.3.0 演进交付与验证记录
+
+- **基线状态**：`v0.2.1` 已提交至 `v02-collab`（`f45c345`）、合并至主工作树 `codex/orca-multiagent`（`5a929e4`，`bubble-sort.js` 未触碰），并已在运行中的 Orca `1.4.320` 将全局 `local.multiagent` 更新至 `0.2.1`（`status: running`，沿用既有授权）。
+- **权限边界**：`orca-plugin.json` 升级至 `0.3.0`，维持 `workspace:read` + `storage:own` 不变，升级无需重新授权审批。
+- **新增模块**：
+  - `orca-plugin/worktree.mjs`：隔离子工作树创建（带 `--repo id:<repoId>` 与 `--parent-worktree`）、2～4 分片并行合并、父工作树冲突拒绝、原子回滚与多符号链接二遍链式逃逸复检。
+  - `orca-plugin/accounts.mjs`：额度错误识别、`orca account list/select` 自动切号（剥离 `--environment local`，识别顶层 `activeAccountIdsByRuntime.host` 并跳过 `needsSignIn`）、本地白名单无 shell 测试执行器（剥离 `NODE_TEST_CONTEXT`、尾部 16 KiB 缓冲、支持 Node/Cargo/Go/Pytest/Unittest 计数且拦截零测试假 PASS）与 Antigravity 降级验收结果强校验。
+  - `orca-plugin/browser.mjs`：`localhost`/`127.0.0.1`/`[::1]` 显式端口白名单、强制 `pageId` 隔离、`location.href` 重定向 SSRF 拦截、6 KiB 无障碍树摘要与 `finally` 标签页回收。
+  - `orca-plugin/memory.mjs`：上下文预算常量（指纹 `1.5 KiB`、增量返工 `2 KiB`、换新会话 `4 KiB`、会话阈值 `40` 条 / `12 KiB`、分片 `2.5 KiB`、UI 摘要 `6 KiB`）、仅 `PASS` 落盘的项目指纹缓存、12 条脱敏历史环与 Markdown 审计导出。
+- **编排与界面**：`worker.mjs` 接入同会话增量返工与超限自动换新会话、并行分片开发、降级验收授权（`authorizeFallback`，禁止 Antigravity 自开发自验收）、子树应用/清理（`applyWorktree` / `discardWorktree`）、审计导出（`exportAudit`）与 5 秒轮询/状态栏提醒；`panel.html`/`panel.css`/`panel.ts` 保持 Graphite 极简风格并按 `revision` 与 `rev` 防跨工作区状态覆盖。
+- **验证与审查（全程使用 Antigravity 自身额度，未调用 `codex` / `dsh`）**：
+  - 两轮独立只读 `research` 子代理对抗式审查：第一轮发现并修复 8 高危 / 4 中危；第二轮发现并修复 3 高危 / 5 中危（含 Orca `account` / `worktree create` 真实参数契约与多符号链接批量逃逸），全部固化为 `tests/v03.test.mjs` 回归用例。
+  - 7 项自动化门禁全通过（`npm test` 58/58 绿灯、`orca plugin types`、`tsc -p orca-plugin`、`orca plugin validate`、`orca plugin check` 双插件、`git diff --check`）。
+  - `/tmp/multiagent-v03-e2e-*` 真实 Git + 真实 `git worktree` + 真实 `node --test` 端到端联调通过（2 分片并行合并 → 第 1 轮真单测 FAIL → 第 2 轮返工 PASS → 应用至含暂存/未暂存/未跟踪用户文件的父工作树且 SHA-256 100% 不变 → 清理全部子工作树与临时目录）。

@@ -1,15 +1,23 @@
 import {
-  busy, canAdjudicate, findMentions, labels, maxLength, members, names, reviewEffort,
-  route, routeCollab, routeDecision, stageLabels, stripMentions,
-  type Agent, type Choice, type CollabState, type Job, type Mode, type Role, type Workspace
+  busy, canAdjudicate, canAuthorizeFallback, findMentions, labels, maxLength, members, names, reviewEffort,
+  route, routeCollab, routeDecision, routeFastTrack, stageLabels, stripMentions,
+  type Agent, type Choice, type CollabState, type HistoryItem, type IsolationMode, type Job, type Mode, type Role, type Workspace
 } from './policy.ts'
 
 type Binding = Pick<Workspace, 'id' | 'instance' | 'branch'>
 type Result<T> = { value: T } | { error: string }
 type Summary = { goal?: string; reply?: string }
-type Draft = { text: string; choice: Choice; mode: Mode }
+type Draft = {
+  text: string; choice: Choice; mode: Mode
+  optWorktree: boolean; optFast: boolean; optPreview: boolean
+  fastPaths: string; fastCmd: string; previewUrl: string
+}
+type FastTrackSpec = { allowedPaths?: string[]; testCommand?: string; previewUrl?: string; developer?: Agent }
 type PanelSubmit = Binding & { previous: string } & (
-  { mode: 'collab'; prompt: string } |
+  {
+    mode: 'collab'; prompt: string; isolation?: IsolationMode; reuseSession?: boolean
+    fastTrack?: boolean | FastTrackSpec; previewUrl?: string
+  } |
   ({ mode?: 'single'; choice: Choice; expected: Agent } & ({ prompt: string } | { text: string }))
 )
 type SubmitInput = PanelSubmit | string | { prompt: string; mode?: Mode }
@@ -19,6 +27,10 @@ declare module 'orca' {
     inspect: { input: {}; output: Result<Workspace> }
     submit: { input: SubmitInput; output: Result<Job> }
     adjudicate: { input: Binding & { jobId: string; decision: string }; output: Result<Job> }
+    authorizeFallback: { input: Binding & { jobId: string }; output: Result<Job> }
+    applyWorktree: { input: Binding & { jobId: string }; output: Result<Job> }
+    discardWorktree: { input: Binding & { jobId: string }; output: Result<Job> }
+    exportAudit: { input: Binding; output: Result<{ filename: string; markdown: string }> }
     summary: { input: Binding & { jobId: string }; output: Result<Summary> }
     diff: { input: Binding; output: Result<{ ok: boolean }> }
     release: { input: Binding & { jobId: string; rev: number }; output: Result<{ ok: boolean }> }
@@ -28,10 +40,12 @@ declare module 'orca' {
 
 const element = (id: string) => document.getElementById(id)!
 const button = (id: string) => element(id) as HTMLButtonElement
+const field = (id: string) => element(id) as HTMLInputElement
 const input = document.querySelector('textarea')!
 const picker = document.querySelector('select')!
 const modeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mode]'))
 const mentionButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mention]'))
+const optButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-opt]'))
 const roleNodes = Array.from(document.querySelectorAll<HTMLElement>('#collab-flow [data-role]'))
 const drafts = new Map<string, Draft>()
 const adjudicateDrafts = new Map<string, string>()
@@ -39,6 +53,9 @@ const latestJobs = new Map<string, Job>()
 
 let ws: Workspace | undefined
 let mode: Mode = 'single'
+let optWorktree = false
+let optFast = false
+let optPreview = false
 let loading = true
 let pending = false
 let draftKey = ''
@@ -51,6 +68,10 @@ let confirmingRev: number | undefined
 const collabPreview = 'Antigravity → DSH → Codex · ' + reviewEffort
 const decisionPreview = 'DSH 返工 → Codex 只读验收 · 限 1 轮'
 
+function parsePathsInput(raw: string): string[] {
+  return raw.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean)
+}
+
 function draftKeyOf(w: Pick<Workspace, 'id' | 'instance' | 'branch'>) {
   return `${w.id}/${w.instance}/${w.branch}`
 }
@@ -59,7 +80,17 @@ function saveCurrentDraft() {
   if (activeAdjudicateJobId) {
     adjudicateDrafts.set(activeAdjudicateJobId, input.value)
   } else if (draftKey) {
-    drafts.set(draftKey, { text: input.value, choice: picker.value as Choice, mode })
+    drafts.set(draftKey, {
+      text: input.value,
+      choice: picker.value as Choice,
+      mode,
+      optWorktree,
+      optFast,
+      optPreview,
+      fastPaths: field('fast-paths').value,
+      fastCmd: field('fast-cmd').value,
+      previewUrl: field('preview-url').value
+    })
   }
 }
 
@@ -77,6 +108,12 @@ function syncDraftContext(nextWs?: Workspace) {
       input.value = saved?.text ?? ''
       picker.value = saved?.choice ?? 'auto'
       mode = saved?.mode ?? 'single'
+      optWorktree = saved?.optWorktree ?? false
+      optFast = saved?.optFast ?? false
+      optPreview = saved?.optPreview ?? false
+      field('fast-paths').value = saved?.fastPaths ?? ''
+      field('fast-cmd').value = saved?.fastCmd ?? ''
+      field('preview-url').value = saved?.previewUrl ?? ''
     }
   }
 }
@@ -107,10 +144,10 @@ function roleState(job: Job, collab: CollabState, role: Role): 'active' | 'done'
   if (role === 'antigravity') return collab.plan ? 'done' : 'idle'
   if (role === 'dsh') {
     return collab.stage === 'reviewing' ||
-      collab.steps.some(s => s.round === collab.round && s.role === 'dsh' && s.status === 'done')
+      collab.steps.some(s => s.round === collab.round && s.stage === 'developing' && s.status === 'done')
       ? 'done' : 'idle'
   }
-  return collab.steps.some(s => s.round === collab.round && s.role === 'codex' && s.status === 'done')
+  return collab.steps.some(s => s.round === collab.round && s.stage === 'reviewing' && s.status === 'done')
     ? 'done' : 'idle'
 }
 
@@ -121,30 +158,61 @@ function syncMode(adjudicating: boolean) {
     btn.disabled = pending || loading || adjudicating
   }
   const isCollab = effectiveMode === 'collab'
+  const showOpts = isCollab && !adjudicating
   element('mentions').hidden = isCollab
+  element('collab-opts').hidden = !showOpts
+  element('fast-fields').hidden = !(showOpts && optFast)
+  element('preview-field').hidden = !(showOpts && optPreview)
   element('picker-wrap').hidden = isCollab
   element('collab-steps').hidden = !isCollab
-  element('collab-steps').textContent = adjudicating ? '定向返工 · 只读验收' : '规划 · 开发 · 验收'
+  element('collab-steps').textContent = adjudicating
+    ? '定向返工 · 只读验收'
+    : optFast
+      ? (optWorktree ? '子树 · 开发 · 验收' : '快速开发 · 验收')
+      : (optWorktree ? '子树 · 规划 · 开发 · 验收' : '规划 · 开发 · 验收')
   input.placeholder = adjudicating ? '输入裁决意见，执行 1 轮返工与验收' : isCollab ? '描述协作任务' : '描述任务，或用 @ 指定成员'
+  for (const btn of optButtons) {
+    const key = btn.dataset.opt
+    const pressed = key === 'worktree' ? optWorktree : key === 'fast' ? optFast : optPreview
+    btn.setAttribute('aria-pressed', String(pressed))
+    btn.disabled = pending || loading || !ws || !showOpts
+  }
+}
+
+function hasFastTrackSpec(): boolean {
+  const customPaths = parsePathsInput(field('fast-paths').value)
+  const customCmd = field('fast-cmd').value.trim()
+  const fp = ws?.fingerprint
+  return Boolean((customPaths.length || fp?.allowedPaths.length) && (customCmd || fp?.testCommand))
 }
 
 function composer() {
   const available = ws?.available ?? []
   const adjudicating = canAdjudicate(ws, ws?.job)
+  const devRole: Agent = ws?.job?.collab?.developerRole || (available.includes('dsh') ? 'dsh' : 'antigravity')
+  const fallbackMode = ws?.job?.collab?.verifierMode === 'antigravity-fallback'
   const pick = adjudicating
-    ? routeDecision(input.value, available)
+    ? routeDecision(input.value, available, devRole, fallbackMode)
     : mode === 'collab'
-      ? routeCollab(input.value, available)
+      ? (optFast ? routeFastTrack(input.value, available, hasFastTrackSpec(), available.includes('dsh') ? 'dsh' : 'antigravity') : routeCollab(input.value, available))
       : route(input.value, picker.value as Choice, available)
   const blocked = busy(ws?.job) && !adjudicating
-  const missing = (adjudicating ? (['dsh', 'codex'] as Agent[]) : members)
-    .filter(id => !available.includes(id)).map(id => names[id])
+  const requiredForMode: Agent[] = adjudicating
+    ? [...new Set<Agent>([devRole, fallbackMode ? 'antigravity' : 'codex'])]
+    : optFast
+      ? [...new Set<Agent>([available.includes('dsh') ? 'dsh' : 'antigravity', 'codex'])]
+      : members
+  const missing = requiredForMode.filter(id => !available.includes(id)).map(id => names[id])
 
   syncMode(adjudicating)
   button('refresh').disabled = loading || pending
   button('send').disabled = loading || pending || blocked || !ws || 'error' in pick
   button('release').disabled = pending || loading
+  button('fallback-review').disabled = pending || loading
+  button('apply-worktree').disabled = pending || loading
+  button('discard-worktree').disabled = pending || loading
   input.disabled = picker.disabled = pending || loading || !ws
+  field('fast-paths').disabled = field('fast-cmd').disabled = field('preview-url').disabled = pending || loading || !ws
   input.style.height = 'auto'
   input.style.height = input.scrollHeight + 'px'
   element('chosen').textContent = picker.selectedOptions[0].text
@@ -176,15 +244,17 @@ function composer() {
     }
   } else if (mode === 'collab') {
     if (missing.length) {
-      suggestion = '协作模式缺少成员 ' + missing.join('、')
+      suggestion = (optFast ? '快速通道缺少成员 ' : '协作模式缺少成员 ') + missing.join('、')
       isError = true
     } else if (!input.value.trim()) {
-      suggestion = collabPreview
+      suggestion = optFast
+        ? (hasFastTrackSpec() ? 'DSH → Codex · 跳过规划' : '请填写允许路径与测试命令')
+        : collabPreview
     } else if ('error' in pick) {
       suggestion = pick.error
       isError = true
     } else {
-      suggestion = collabPreview
+      suggestion = optFast ? pick.reason : collabPreview
     }
   } else {
     if (!available.length) {
@@ -270,10 +340,31 @@ function renderCollab(job: Job, collab: CollabState) {
   renderPaths('collab-scope', 'collab-scope-wrap', collab.plan?.allowedPaths ?? [])
   renderPaths('collab-changed', 'collab-changed-wrap', collab.changedFiles ?? [])
 
+  const shards = collab.shardStatuses ?? []
+  const shardsEl = element('collab-shards')
+  shardsEl.replaceChildren()
+  element('collab-shards-wrap').hidden = !shards.length
+  for (const s of shards) {
+    const code = document.createElement('code')
+    const st = s.status === 'done' ? '完成' : s.status === 'failed' ? '失败' : '运行中'
+    code.textContent = `${s.id} · ${st}`
+    shardsEl.append(code)
+  }
+
+  const bc = collab.browserCheck
+  element('collab-browser-wrap').hidden = !bc
+  if (bc) {
+    const bBadge = element('collab-browser-badge')
+    bBadge.textContent = bc.ok ? '通过' : '异常'
+    bBadge.dataset.ok = String(bc.ok)
+    element('collab-browser-summary').textContent = bc.summary
+  }
+
   const verdict = collab.lastVerdict
   element('collab-verdict-wrap').hidden = !verdict
   if (verdict) {
-    element('collab-verdict-label').textContent = verdict.round === collab.round ? '验收' : `第 ${verdict.round} 轮验收`
+    const fallbackTag = collab.verifierMode === 'antigravity-fallback' ? ' · 降级(非沙箱)' : ''
+    element('collab-verdict-label').textContent = (verdict.round === collab.round ? '验收' : `第 ${verdict.round} 轮验收`) + fallbackTag
     const badge = element('collab-verdict')
     badge.textContent = verdict.verdict
     badge.dataset.verdict = verdict.verdict
@@ -306,7 +397,12 @@ function receiptText(job: Job) {
   if (job.collab?.steps.length) {
     for (const step of job.collab.steps) {
       const status = step.status === 'done' ? '已完成' : labels[step.status]
-      const head = `第 ${step.round} 轮 · ${names[step.role]} · ${status}`
+      const tags = [
+        step.reusedSession ? `复用 #${step.turnIndex ?? 2}` : '',
+        step.rolledOver ? '换新会话' : '',
+        step.accountRotated ? `切号 ${step.accountRotated}` : ''
+      ].filter(Boolean).join(' · ')
+      const head = `第 ${step.round} 轮 · ${names[step.role]} · ${status}${tags ? ` (${tags})` : ''}`
       const refs = [
         step.sessionId && '会话 ' + step.sessionId,
         step.requestId ? '请求 ' + step.requestId : step.intentId && '核验 ' + step.intentId
@@ -318,6 +414,34 @@ function receiptText(job: Job) {
     if (job.requestId) lines.push('请求　' + job.requestId)
   }
   return lines.join('\n')
+}
+
+function renderHistory(items: HistoryItem[]) {
+  const container = element('history-list')
+  container.replaceChildren()
+  button('history-toggle').hidden = !items.length
+  if (!items.length) {
+    container.hidden = true
+    button('history-toggle').setAttribute('aria-expanded', 'false')
+    return
+  }
+  for (const h of items) {
+    const row = document.createElement('div')
+    row.className = 'history-row'
+    const head = document.createElement('div')
+    head.className = 'history-head'
+    const strong = document.createElement('strong')
+    strong.textContent = h.verdict || labels[h.state]
+    const meta = document.createElement('span')
+    const ts = new Date(h.updatedAt || h.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    meta.textContent = `${ts} · ${h.branch} · ${h.mode === 'collab' ? '协作' : names[h.agent]}`
+    head.append(strong, meta)
+    const desc = document.createElement('div')
+    desc.className = 'history-goal'
+    desc.textContent = h.goal || h.note || h.id
+    row.append(head, desc)
+    container.append(row)
+  }
 }
 
 function render() {
@@ -339,6 +463,8 @@ function render() {
     element('task').dataset.job = job.id
     element('details').hidden = true
     button('receipt').setAttribute('aria-expanded', 'false')
+    element('history-list').hidden = true
+    button('history-toggle').setAttribute('aria-expanded', 'false')
     document.querySelector('main')!.scrollTop = 0
   }
 
@@ -346,7 +472,7 @@ function render() {
   const isCollab = !!collab || job.mode === 'collab'
   const showCollab = !!collab
 
-  element('agent').textContent = isCollab ? '协作' : names[job.agent]
+  element('agent').textContent = isCollab ? (collab?.isolation === 'worktree' ? '协作 · 子树' : '协作') : names[job.agent]
   const statusText = showCollab && !['uncertain', 'waiting', 'released', 'suspended', 'failed'].includes(job.state)
     ? stageLabels[collab.stage]
     : labels[job.state]
@@ -357,9 +483,11 @@ function render() {
 
   const releasable = canRelease(ws, job)
   const adjudicating = canAdjudicate(ws, job)
+  const fallbackable = canAuthorizeFallback(ws, job)
   const suspendedReason = collab?.suspendedReason || (job.state === 'suspended' ? job.note : '')
   const uncertainReason = job.state === 'uncertain' || (releasable && !suspendedReason) ? job.note : ''
-  const compactSuspended = showCollab && collab.stage === 'suspended' && !!collab.lastVerdict?.findings.length && !!collab.suspendedCode
+  const compactSuspended = showCollab && collab.stage === 'suspended' && !!collab.lastVerdict?.findings.length &&
+    (collab.suspendedCode === 'rework_limit' || collab.suspendedCode === 'final_limit')
     ? collab.suspendedCode === 'final_limit'
       ? (job.state === 'released' ? '定向返工后未通过，已人工接管。' : '定向返工后仍未通过，请查看改动并解除占用。')
       : (job.state === 'released'
@@ -385,12 +513,24 @@ function render() {
   confirmingRev = undefined
   button('release').textContent = '解除占用'
   button('release').hidden = !releasable
+  button('fallback-review').hidden = !fallbackable
   element('reconcile').hidden = !showReconcile
   element('reconcile').dataset.tone = releasable ? 'warn' : 'muted'
   element('reconcile-title').textContent = job.state === 'released' ? '已人工接管' : suspendedReason ? '挂起原因' : '待核对'
   element('reconcile-reason').textContent = reconcileReason
 
+  const passed = showCollab && collab.stage === 'done'
+  const iw = collab?.isolatedWorktree
+  const showApply = Boolean(passed && iw && !iw.applied && !iw.cleaned)
+  const showDiscard = Boolean(passed && iw && !iw.cleaned)
+  const showCommit = Boolean(passed && (!iw || iw.applied))
+  element('post-pass').hidden = !(showApply || showDiscard || showCommit)
+  button('apply-worktree').hidden = !showApply
+  button('discard-worktree').hidden = !showDiscard
+  button('prefill-commit').hidden = !showCommit
+
   element('details').textContent = receiptText(job)
+  renderHistory(ws.history ?? [])
 
   if (!showCollab && job.state === 'done') {
     const turn = revision
@@ -454,16 +594,21 @@ async function submit() {
   if (!ws || pending || loading) return
   const adjudicating = canAdjudicate(ws, ws.job)
   if (busy(ws.job) && !adjudicating) return
+  const devRole: Agent = ws.job?.collab?.developerRole || (ws.available.includes('dsh') ? 'dsh' : 'antigravity')
+  const fallbackMode = ws.job?.collab?.verifierMode === 'antigravity-fallback'
   const pick = adjudicating
-    ? routeDecision(input.value, ws.available)
+    ? routeDecision(input.value, ws.available, devRole, fallbackMode)
     : mode === 'collab'
-      ? routeCollab(input.value, ws.available)
+      ? (optFast ? routeFastTrack(input.value, ws.available, hasFastTrackSpec(), ws.available.includes('dsh') ? 'dsh' : 'antigravity') : routeCollab(input.value, ws.available))
       : route(input.value, picker.value as Choice, ws.available)
   if ('error' in pick) return
   const turn = revision
   const submittedKey = draftKey
   const submittedAdjudicateId = adjudicating ? ws.job!.id : ''
   const submittedText = input.value
+  const fastPaths = parsePathsInput(field('fast-paths').value)
+  const fastCmd = field('fast-cmd').value.trim()
+  const previewVal = optPreview ? field('preview-url').value.trim() : ''
   error()
   resetConfirm()
   pending = true
@@ -472,7 +617,21 @@ async function submit() {
     const result = adjudicating
       ? await orca.plugin.request('adjudicate', { ...binding(ws), jobId: submittedAdjudicateId, decision: submittedText })
       : await orca.plugin.request('submit', mode === 'collab'
-        ? { ...binding(ws), prompt: submittedText, mode: 'collab', previous: ws.job?.id ?? '' }
+        ? {
+            ...binding(ws),
+            prompt: submittedText,
+            mode: 'collab',
+            previous: ws.job?.id ?? '',
+            isolation: optWorktree ? 'worktree' : 'inplace',
+            reuseSession: true,
+            ...(optFast ? {
+              fastTrack: {
+                ...(fastPaths.length ? { allowedPaths: fastPaths } : {}),
+                ...(fastCmd ? { testCommand: fastCmd } : {})
+              }
+            } : {}),
+            ...(previewVal ? { previewUrl: previewVal } : {})
+          }
         : { ...binding(ws), prompt: submittedText, mode: 'single', choice: picker.value as Choice, expected: pick.agent, previous: ws.job?.id ?? '' })
     if ('error' in result) {
       if (turn === revision) throw new Error(result.error)
@@ -545,6 +704,32 @@ for (const btn of mentionButtons) {
   }
 }
 
+for (const btn of optButtons) {
+  btn.onclick = () => {
+    if (pending || loading || !ws || mode !== 'collab' || canAdjudicate(ws, ws?.job)) return
+    const key = btn.dataset.opt
+    if (key === 'worktree') optWorktree = !optWorktree
+    else if (key === 'fast') {
+      optFast = !optFast
+      if (optFast && ws.fingerprint) {
+        if (!field('fast-paths').value.trim()) field('fast-paths').value = ws.fingerprint.allowedPaths.join(', ')
+        if (!field('fast-cmd').value.trim()) field('fast-cmd').value = ws.fingerprint.testCommand
+      }
+    } else if (key === 'preview') {
+      optPreview = !optPreview
+      if (optPreview && ws.fingerprint?.previewUrl && !field('preview-url').value.trim()) {
+        field('preview-url').value = ws.fingerprint.previewUrl
+      }
+    }
+    saveCurrentDraft()
+    composer()
+  }
+}
+
+for (const id of ['fast-paths', 'fast-cmd', 'preview-url']) {
+  field(id).oninput = () => { if (loading || !ws) return; saveCurrentDraft(); composer() }
+}
+
 document.querySelectorAll<HTMLButtonElement>('[data-start]').forEach(btn => {
   btn.onclick = () => { if (!ws || pending || loading) return; input.value = btn.dataset.start! + input.value; saveCurrentDraft(); input.focus(); composer() }
 })
@@ -554,6 +739,90 @@ button('receipt').onclick = () => {
   details.hidden = !details.hidden
   button('receipt').setAttribute('aria-expanded', String(!details.hidden))
   if (!details.hidden) details.scrollIntoView({ block: 'nearest' })
+}
+
+button('history-toggle').onclick = () => {
+  const list = element('history-list')
+  list.hidden = !list.hidden
+  button('history-toggle').setAttribute('aria-expanded', String(!list.hidden))
+  if (!list.hidden) list.scrollIntoView({ block: 'nearest' })
+}
+
+button('export-audit').onclick = async () => {
+  if (!ws || pending || loading) return
+  try {
+    const result = await orca.plugin.request('exportAudit', binding(ws))
+    if ('error' in result) { error(result.error); return }
+    if (!orca.files?.saveAs) { error('当前环境不支持导出文件。'); return }
+    await orca.files.saveAs({
+      suggestedName: result.value.filename,
+      mimeType: 'text/markdown;charset=utf-8',
+      data: result.value.markdown
+    })
+  } catch { error('导出审计报告失败。') }
+}
+
+button('fallback-review').onclick = async () => {
+  if (!ws?.job || pending || loading) return
+  const turn = revision
+  const targetId = ws.id
+  const reqPayload = { ...binding(ws), jobId: ws.job.id }
+  pending = true
+  error()
+  composer()
+  try {
+    const result = await orca.plugin.request('authorizeFallback', reqPayload)
+    if (turn !== revision || !ws || ws.id !== targetId) return
+    if ('error' in result) error(result.error)
+    else if ((result.value.rev ?? 0) >= jobRev) { ws.job = result.value; jobRev = result.value.rev ?? jobRev; render() }
+  } catch { if (turn === revision) error('授权降级验收失败，请刷新。') }
+  finally { pending = false; composer() }
+}
+
+button('apply-worktree').onclick = async () => {
+  if (!ws?.job || pending || loading) return
+  const turn = revision
+  const targetId = ws.id
+  const reqPayload = { ...binding(ws), jobId: ws.job.id }
+  pending = true
+  error()
+  composer()
+  try {
+    const result = await orca.plugin.request('applyWorktree', reqPayload)
+    if (turn !== revision || !ws || ws.id !== targetId) return
+    if ('error' in result) error(result.error)
+    else if ((result.value.rev ?? 0) >= jobRev) { ws.job = result.value; jobRev = result.value.rev ?? jobRev; render() }
+  } catch { if (turn === revision) error('应用隔离子工作树改动失败。') }
+  finally { pending = false; composer() }
+}
+
+button('discard-worktree').onclick = async () => {
+  if (!ws?.job || pending || loading) return
+  const turn = revision
+  const targetId = ws.id
+  const reqPayload = { ...binding(ws), jobId: ws.job.id }
+  pending = true
+  error()
+  composer()
+  try {
+    const result = await orca.plugin.request('discardWorktree', reqPayload)
+    if (turn !== revision || !ws || ws.id !== targetId) return
+    if ('error' in result) error(result.error)
+    else if ((result.value.rev ?? 0) >= jobRev) { ws.job = result.value; jobRev = result.value.rev ?? jobRev; render() }
+  } catch { if (turn === revision) error('清理隔离子工作树失败。') }
+  finally { pending = false; composer() }
+}
+
+button('prefill-commit').onclick = () => {
+  if (!ws?.job?.collab || pending || loading) return
+  const files = ws.job.collab.changedFiles.slice(0, 12).join(', ')
+  mode = 'single'
+  picker.value = 'auto'
+  input.value = `整理已通过验收的改动${files ? `（${files}）` : ''}，生成简洁的 Git 提交说明并核对 git status，不自动 push。`
+  saveCurrentDraft()
+  input.focus()
+  input.setSelectionRange(input.value.length, input.value.length)
+  composer()
 }
 
 button('diff').onclick = async () => {

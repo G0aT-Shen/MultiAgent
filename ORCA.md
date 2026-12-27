@@ -1,4 +1,4 @@
-# MultiAgent for Orca · v0.2.1
+# MultiAgent for Orca · v0.3.0
 
 在 Orca 左侧选择已有提交的本机 Git 工作树，打开右侧 **MultiAgent**，确认顶部的项目和分支。输入任务后按 **⌘ Enter** 或点击发送。继续追问、授权或取消，使用中间的原生聊天。
 
@@ -9,29 +9,35 @@
 | 自动选择 | 日常开发、测试和文档优先 DSH，规划和界面设计优先 Antigravity，代码审查、排错和架构设计优先 Codex。发送前可改选。 |
 | 下拉选择，或写 `@codex`、`@antigravity`、`@dsh` | 保留原文。点名冲突、多名成员或指定成员未安装时停止发送。 |
 | Codex 档位 | 默认 `medium`，复杂故障和架构设计用 `high`，疑难问题和关键决策用 `xhigh`。开头写 `@codex medium`、`@codex high` 或 `@codex xhigh` 可覆盖关键词判断。 |
-| 回执 | 显示任务、会话和请求 ID。已回复表示 Orca 确认该轮结束。 |
-| 查看改动 | 在 Orca 打开当前工作树全部未提交改动（含手动或其他会话的修改）。 |
+| 回执与导出 | 回执显示任务、会话和请求 ID；**导出** 通过 Orca `files.saveAs` 保存 Markdown 审计报告。 |
+| 查看改动 | 打开当前工作树（或未应用的隔离子工作树）的未提交改动。 |
 
-侧栏仅在能核对单轮会话时预览回复。切换工作区或分支会分别暂存输入草稿，重载面板后清空。每次派给一人，不读取账号登录态与余额。
+侧栏仅在能核对单轮会话时预览回复。切换工作区或分支会分别暂存输入草稿，重载面板后清空。每次派给一人。
 
 ## 协作模式
 
-底部切换至 **协作** 后固定按 `Antigravity（范围规划）→ DSH（Orca 原生会话开发）→ Codex（codex exec -s read-only 独立只读沙箱验收）` 推进。协作模式仅拦截成员点名（`@codex`、`@dsh`、`@antigravity`、`@all`、`@所有人`），放行 `@types/pkg`、`@media`、`@param`、装饰器、包作用域与邮箱；缺少任一成员时停止发送。
+底部切换至 **协作** 后默认按 `Antigravity（范围规划）→ DSH（Orca 原生会话开发）→ Codex（codex exec -s read-only 独立只读沙箱验收）` 推进。协作模式仅拦截成员点名（`@codex`、`@dsh`、`@antigravity`、`@all`、`@所有人`），放行 `@types/pkg`、`@media`、`@param`、装饰器、包作用域与邮箱。
 
-每次独立派工、规划、开发和返工均新开会话。每轮验收都使用临时只读进程，固定 `--model gpt-6.3-astra --effort medium`，参数仅作用于本次进程，不写入全局配置。直接在原生聊天追问沿用该聊天的上下文和设置。
+### v0.3.0 协作增强与上下文预算
 
-- 规划输出目标、`allowedPaths`、验收清单和单条工作树内 `testCommand`（通过工具、参数、脚本名称与测试路径白名单限制为单条测试命令，拒绝管道、重定向、命令串联、环境变量展开、URL、越界路径与常见写入型标志；只读验收由 `codex exec -s read-only` 沙箱强制隔离写入，开发阶段由开发后 Git 快照守卫拦截工作树内越界或暂存副作用，工作树外部路径写入不在 Git 快照追踪范围内），规划前后工作树快照必须一致。
-- 开发只允许修改 `allowedPaths` 内基线干净的文件；快照保护覆盖 Git 分支引用（`HEAD` 与符号引用）、跟踪文件、索引状态（含文件模式与 `git add -N`）及未忽略的未跟踪文件（不含 `.gitignore` 忽略项与空目录）；禁止 `git add` 新增暂存、修改已有暂存、创建指向工作树外部的多级或单级符号链接、提交、重置或切换分支。
-- 验收由独立 Codex 只读进程读取未提交差异并复跑 `testCommand`，只接受结构化 JSON（校验命令一致、`testStatus`、`testExitCode`、通过/失败/取消计数、文件级 `checkedFiles` 覆盖全部改动文件且摘要与证据无矛盾或受阻信号；`FAIL` 若因环境/权限/沙箱受阻则立即挂起，不消耗返工轮次），验收前后快照必须一致。
-- 首次开发加最多 2 轮自动返工（共 3 轮）。每轮返工沿用原规划范围与验收标准，仅追加当前轮次、上一轮 `findings`（及挂起裁决时的用户裁决意见），不转发历史聊天或验收私有摘要。
-- 第 3 轮仍 `FAIL` 挂起后，若挂起期间工作树无手动改动，可在底部独立裁决输入框提交裁决意见执行 **1 轮定向返工 + 只读验收**（第 4 轮硬熔断封顶），或通过 **查看改动** 与 **解除占用** 人工接管收口。
-- 越界改动、擅自暂存、触碰基线已有用户修改、快照漂移、证据缺失或回执未明时自动挂起或锁定，禁止自动重发，解除占用不会取消原生会话。
+- **隔离子工作树与并行分片（`隔离子树`）**：通过 `orca worktree create --repo id:<repoId> --parent-worktree ... --setup skip` 在干净子工作树执行，不受父工作树未提交文件或 200 KiB 基线存储上限阻塞。若规划输出 2～4 个 `allowedPaths` 互不重叠的 `shards`，第 1 轮并行在独立分片子工作树开发，经快照校验后合并至主子工作树统一验收并自动清理分片子树。验收 `PASS` 后通过 **应用改动** 回写父工作树（遇同路径未提交修改自动拒绝，写盘失败自动回滚，双遍复检链式符号链接防逃逸），或 **清理子树** 放弃临时改动。
+- **额度感知自动切号与降级验收**：捕获 `usage limit` / `429` 额度错误时通过 `orca account list` / `select`（自动排除当前活跃号与未登录号）切至备用账号重试。若 Codex 全部账号不可用且工作树无漂移，挂起为 `verifier_unavailable`；用户可在面板一键授权 **改用 Antigravity 降级验收**（先本机无 shell 运行白名单 `testCommand` 并核验快照零改动，再由 Antigravity 只读审查并强制受本地真实测试结果约束，且禁止 Antigravity 自开发自验收；界面与导出报告显式标注 `降级(非沙箱)`）。
+- **两阶段快速通道（`快速通道`）**：跳过规划阶段，直接 `开发 → 验收`。允许路径与测试命令可手动填写，或自动预填自仓库已验证的项目指纹。
+- **同会话增量返工与上下文预算治理**：面板默认开启同会话返工，第 2～4 轮仅发送 `<= 2 KiB` 的增量 `findings` 与 `planDigest`，避免开发者反复重读代码；当会话条目 `> 40`、累计输入 `> 12 KiB` 或 Orca 返回 `limited` 时自动换新会话并压缩上下文（`<= 4 KiB`）；分片提示词控制在 `<= 2.5 KiB`，项目指纹 `<= 1.5 KiB`，UI 快照 `<= 6 KiB`。原生等待采用 5 秒轮询并结合 `workspace.list({ includeStatus: true })` 探测权限阻塞，状态栏使用 `bell`/`check`/`warning` 图标与配色实时提示。
+- **本机 UI 预览核验（`UI 预览`）**：仅放行 `localhost` / `127.0.0.1` / `[::1]` 显式端口的 HTTP(S) 地址，后台打开工作树标签页采集 `--compact --depth 5` 无障碍树与运行态探针并校验跳转后 `location.href`（拦截重定向 SSRF，结束后强制关闭标签页）。检测到前端错误遮罩或页面异常时硬拦截 `PASS`。
+- **项目指纹、历史环与通过后收口**：仅在 `PASS` 后缓存仓库级 `testCommand` 与 `allowedPaths` 指纹；每工作树维护最多 12 条（`<= 20 KiB`）脱敏任务历史（不含 `baseline` 与原始输入）；支持 **导出** Markdown 审计报告与 `PASS` 后一键 **拟定提交**（预填单人模式输入框，不自动提交或推送）。
+
+### 既有安全边界（延续自 v0.2.1）
+
+- 规划输出目标、`allowedPaths`、验收清单与单条白名单 `testCommand`（禁止管道、重定向、命令串联、`--passWithNoTests`、环境变量展开与越界路径），规划前后快照一致，拒绝直接复制原始需求。
+- 原位模式保护基线已有暂存、未暂存与未跟踪用户文件，拦截 `git add`、`git add -N`、索引权限变更、树外符号链接、提交、重置或切分支。
+- 验收要求 13 字段结构化 `REVIEW_SCHEMA` 与真实计数一致，零测试运行一律拦截为 `blocked`；第 3 轮仍 `FAIL` 挂起后支持 1 轮用户裁决定向返工（第 4 轮硬熔断）。
 
 ## 状态与恢复边界
 
-每个工作树只保留最近一次插件任务的元数据。插件运行在 Orca 托管的单 Worker 进程内，同一工作树同一时间只允许一个插件任务推进，跨实例共享进程内写锁、恢复串行化状态、写序号与单调版本号；解除占用强制绑定任务版本并仅允许已进入待核对或挂起态的任务。发送前依次复核存储所有权、快照分支摘要（并与 Orca 工作树分支交叉核验）及工作树目标；由于 Orca CLI 的会话发送接口不支持原子携带分支与文件快照前置条件，从最后一次预检异步返回到 CLI 实际投递完成之间的外部终端并发切分支或改文件无法由插件原子阻断。Orca `storage.set` 无事务回滚接口：写入发起前收到取消信号保证零落盘，写入进行中收到取消信号则立即中止派工并重试补偿恢复先前记录（版本号保持单调递增）。运行中的任务切换分支后转入持久化待核对并重试落盘（若持久化存储持续不可用且 Worker 进程在重试成功前崩溃，未落盘的内存失效标记无法跨进程保留），其他原生会话仍可改文件。发送前先持久化 `pendingIntent` 与提示词哈希，收到回执后再记录请求 ID；重启后仅续查结构完整、轮次上限合法且具合法提示词哈希的原请求，状态不明或等待超时均转入待核对并禁止重发。插件不直接保存原始输入字段（`prompt` / `decision`），并拒绝规划器直接复制或嵌入原始需求文本；仅持久化结构化规划、验收结果及最多 550 字的步骤摘要，重启恢复时会按协作上下文上限（100 条）从已核验的原生会话回读输入用于内存脱敏（若原原生会话已删除则无法回读脱敏，请勿在提示词中粘贴密钥或凭据）；完整对话保存在 Orca 中，只读验收临时文件写入系统临时目录并自动清理。
+每个工作树保留最近一次任务元数据、仓库指纹（`fp.*`）与 12 条历史环（`hist.*`）。进程内共享写锁、写序号、`reconciling`、引用计数 `activeNativeWaits`、`jobCheckouts` 与 `inFlightInspects`；解除占用强制绑定整数 `rev` 且仅允许 `uncertain` / `suspended`；发送前先落盘 `pendingIntent` 与 `promptHash`，未明发送或重启后非确认态均转入 `uncertain` 禁止自动重发。
 
-刷新会重新读取当前工作树和安装列表。显示“待核对”时，先在原生会话确认执行状态，任务停止后再解除占用。排查命令：
+排查命令：
 
 ```sh
 orca agent wait <请求ID> --timeout 5 --json
@@ -40,29 +46,14 @@ orca agent read orca_session_id:<会话ID> --limit 100 --json
 
 ## 安装和外观
 
-使用已启动的 [Orca 1.4.320](https://github.com/stablyai/orca/releases/tag/v1.4.320) 和配套 CLI（`/Applications/Orca.app/Contents/Resources/bin/orca`，已软链至 `~/.local/bin/orca`）。只读验收默认解析 `CODEX_BIN` 或本机 ChatGPT.app 内置 Codex CLI（`codex-cli 0.180.0-alpha.5.1`）。在 `v02-collab` 仓库根目录执行：
-
-```sh
-/Applications/Orca.app/Contents/Resources/bin/orca status
-/Applications/Orca.app/Contents/Resources/bin/orca plugin system on
-/Applications/Orca.app/Contents/Resources/bin/orca plugin install ./orca-theme
-/Applications/Orca.app/Contents/Resources/bin/orca plugin inspect ./orca-plugin
-/Applications/Orca.app/Contents/Resources/bin/orca plugin install ./orca-plugin
-```
-
-首次安装返回审批指纹，核对源码、路径和权限后按提示带上 `--approve <指纹>` 确认。使用 `orca plugin open local.multiagent --panel dispatch` 打开面板。在 **设置 → 外观** 将浅色和深色主题分别设为 **Graphite Light** 和 **Graphite Dark**。
-
-Graphite 为纯数据主题。[插件](orca-plugin/orca-plugin.json) 版本为 `0.2.1`，权限为 `workspace:read` 和 `storage:own`，由 Node.js Worker 通过 [Orca CLI](https://orca.dev/docs/cli/reference) 调用本机原生会话。DSH 走 [Orca 原生聊天](https://orca.dev/docs/agents/native-chat)，验收走 `codex exec -s read-only`，不启动旧 4310 服务，不接 `dsh-bridge`。
-
-原目录 `/Users/hanyangshen/Documents/MultiAgent` 保留 v0.1，全局已安装版 `local.multiagent` 指向该目录的 `0.1.0`。确认合并到主工作树后再执行更新：
+适配 [Orca 1.4.320](https://github.com/stablyai/orca/releases/tag/v1.4.320)（`/Applications/Orca.app/Contents/Resources/bin/orca`）。[插件](orca-plugin/orca-plugin.json) 版本为 `0.3.0`，权限保持 `workspace:read` 与 `storage:own` 不变（同源升级无需重新审批）。DSH 始终走 Orca 原生聊天，不启动旧 4310 服务，不接 `dsh-bridge`。
 
 ```sh
 /Applications/Orca.app/Contents/Resources/bin/orca plugin update local.multiagent
+/Applications/Orca.app/Contents/Resources/bin/orca plugin list --json
 ```
 
 ## 源码验证
-
-Node.js 24 可直接运行单测，Orca CLI 生成本地类型并校验清单：
 
 ```sh
 npm test

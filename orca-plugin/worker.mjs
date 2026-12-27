@@ -2,13 +2,29 @@ import { createHash, randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { call, runCodexReadOnlyReview } from './cli.mjs'
-import { busy, canAdjudicate, codexFlags, labels, members, names, route, routeCollab, routeDecision, stageLabels } from './policy.ts'
+import {
+  busy, canAdjudicate, canAuthorizeFallback, codexFlags, labels, members, names,
+  route, routeCollab, routeDecision, routeFastTrack, stageLabels
+} from './policy.ts'
 import { captureSnapshot, equalSnapshots, snapshotDigest, verifyDeveloperChanges } from './snapshot.mjs'
 import {
-  initialCollab, afterPlanning, afterDevelopment, afterReview, resumeWithDecision, suspend, updateStep,
-  buildPlannerPrompt, buildDeveloperPrompt, buildReviewerPrompt, REVIEW_SCHEMA, invalidReview,
+  initialCollab, initialFastTrackCollab, afterPlanning, afterDevelopment, afterReview,
+  resumeWithDecision, resumeWithFallbackVerifier, suspend, updateStep,
+  buildPlannerPrompt, buildDeveloperPrompt, buildDeltaDeveloperPrompt, buildShardDeveloperPrompt,
+  buildReviewerPrompt, planDigest, REVIEW_SCHEMA, invalidReview,
   validatePersistedPlan, MAX_AUTO_ROUNDS, MAX_ADJUDICATED_ROUNDS
 } from './collab.mjs'
+import {
+  capFindings, capUtf8, formatAuditMarkdown, isQuotaError, loadProjectFingerprint,
+  loadTaskHistory, recordTaskHistory, saveProjectFingerprint, shouldReuseDevSession
+} from './memory.mjs'
+import { captureBrowserEvidence, validatePreviewUrl } from './browser.mjs'
+import {
+  applyChildChangesToParent, cleanupChildWorktree, createChildWorktree, mergeShardIntoPrimary
+} from './worktree.mjs'
+import {
+  buildFallbackReviewerPrompt, reconcileFallbackVerdict, runLocalTestCommand, tryRotateAccount
+} from './accounts.mjs'
 
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 const keyOf = id => 'task.' + sha256(id).slice(0, 32)
@@ -35,34 +51,58 @@ function hasValidCollab(job) {
   }
   if (!Array.isArray(c.steps) || !c.steps.every(s => s && typeof s === 'object' && !Array.isArray(s) && VALID_ROLES.has(s.role))) return false
   let prevRound = 0
-  let dshSteps = 0
+  let devSteps = 0
   for (const s of c.steps) {
     if (!Number.isInteger(s.round) || s.round < 1 || s.round > expectedMax || s.round < prevRound) return false
     prevRound = s.round
-    if (s.role === 'dsh') dshSteps++
+    if (s.stage === 'developing') devSteps++
   }
-  if (dshSteps > c.round) return false
+  if (devSteps > c.round) return false
   if (job.state === 'running' && c.steps.length && c.steps.at(-1).round !== c.round) return false
   if (!Array.isArray(c.changedFiles) || !c.changedFiles.every(f => typeof f === 'string')) return false
-  const needsPlan = (c.stage !== 'planning' && c.stage !== 'suspended') || c.suspendedCode === 'rework_limit'
+  const needsPlan = (c.stage !== 'planning' && c.stage !== 'suspended') ||
+    c.suspendedCode === 'rework_limit' || c.suspendedCode === 'verifier_unavailable'
   if (needsPlan && !validatePersistedPlan(c.plan)) return false
   if (c.plan !== null && c.plan !== undefined && !validatePersistedPlan(c.plan)) return false
   if (c.suspendedCode === 'rework_limit') {
     if (!c.lastVerdict || !Array.isArray(c.lastVerdict.findings) || !c.lastVerdict.findings.length ||
-        !c.steps.some(s => s.role === 'codex' && s.round === MAX_AUTO_ROUNDS)) return false
+        !c.steps.some(s => (s.role === 'codex' || s.stage === 'reviewing') && s.round === MAX_AUTO_ROUNDS)) return false
   }
   return true
 }
 
-const visible = ({ baseline, suspendedDigest, promptHash, ...job }) => {
-  if (job.collab?.suspendedCode === 'rework_limit' &&
-      (!baseline || !isSha256(suspendedDigest) || !hasValidCollab(job))) {
-    return { ...job, collab: { ...job.collab, suspendedCode: null } }
+function sanitizeIsolatedWorktree(iw) {
+  if (!iw || typeof iw !== 'object') return iw
+  return {
+    id: iw.id,
+    branch: iw.branch,
+    applied: Boolean(iw.applied),
+    cleaned: Boolean(iw.cleaned)
   }
-  return job
+}
+
+const visible = ({ baseline, suspendedDigest, promptHash, ...job }) => {
+  let collab = job.collab
+  if (collab && typeof collab === 'object') {
+    const needsDigest = collab.suspendedCode === 'rework_limit' || collab.suspendedCode === 'verifier_unavailable'
+    if (needsDigest && (!baseline || !isSha256(suspendedDigest) || !hasValidCollab(job))) {
+      collab = { ...collab, suspendedCode: null }
+    }
+    if (collab.isolatedWorktree) {
+      collab = { ...collab, isolatedWorktree: sanitizeIsolatedWorktree(collab.isolatedWorktree) }
+    }
+    if (collab.devSession) {
+      const { devSession, ...restCollab } = collab
+      collab = restCollab
+    }
+  }
+  return collab === job.collab ? job : { ...job, collab }
 }
 const keepBaseline = job => busy(job) && (job.state !== 'suspended' ||
-  (job.collab?.stage === 'suspended' && job.collab.suspendedCode === 'rework_limit' && !job.collab.adjudicated))
+  (job.collab?.stage === 'suspended' && (
+    (job.collab.suspendedCode === 'rework_limit' && !job.collab.adjudicated) ||
+    job.collab.suspendedCode === 'verifier_unavailable'
+  )))
 const intent = (role, round, stage) => ({ intentId: randomUUID(), role, round, stage, at: Date.now() })
 const own = (obj, key) => Object.hasOwn(obj, key) ? obj[key] : undefined
 const STORAGE_LIMIT_BYTES = 250 * 1024
@@ -81,12 +121,32 @@ const getCoord = () => {
     taintedJobs: new Set(),
     reconciling: new Map(),
     recoveredActive: new Set(),
-    activeNativeWaits: new Set(),
+    activeNativeWaits: new Map(),
     jobCheckouts: new Map(),
     inFlightInspects: new Map()
   }
   globalThis[COORD_KEY] = created
   return created
+}
+function incNativeWait(jobId) {
+  if (!jobId) return
+  const w = getCoord().activeNativeWaits
+  if (w instanceof Map) w.set(jobId, (w.get(jobId) ?? 0) + 1)
+  else w.add(jobId)
+}
+function decNativeWait(jobId) {
+  if (!jobId) return
+  const w = getCoord().activeNativeWaits
+  if (w instanceof Map) {
+    const next = (w.get(jobId) ?? 1) - 1
+    if (next <= 0) w.delete(jobId)
+    else w.set(jobId, next)
+  } else w.delete(jobId)
+}
+function hasNativeWait(jobId) {
+  if (!jobId) return false
+  const w = getCoord().activeNativeWaits
+  return w instanceof Map ? (w.get(jobId) ?? 0) > 0 : w.has(jobId)
 }
 class StaleJob extends Error {}
 
@@ -238,6 +298,14 @@ function uncertain(job, note) {
       suspendedReason: typeof collab.suspendedReason === 'string' ? collab.suspendedReason : null,
       suspendedCode: null,
       adjudicated: Boolean(collab.adjudicated),
+      ...(collab.isolation ? { isolation: collab.isolation } : {}),
+      ...(collab.verifierMode ? { verifierMode: collab.verifierMode } : {}),
+      ...(collab.reuseSession ? { reuseSession: true } : {}),
+      ...(collab.fastTrack ? { fastTrack: true } : {}),
+      ...(VALID_ROLES.has(collab.developerRole) ? { developerRole: collab.developerRole } : {}),
+      ...(collab.isolatedWorktree ? { isolatedWorktree: collab.isolatedWorktree } : {}),
+      ...(collab.browserCheck ? { browserCheck: collab.browserCheck } : {}),
+      ...(Array.isArray(collab.shardStatuses) ? { shardStatuses: collab.shardStatuses } : {}),
       steps: nextSteps
     }
   } else if (isCollabJob(job)) {
@@ -255,11 +323,15 @@ function currentJob(ws, job) {
 }
 
 export function createDispatcher(options, legacyCli) {
+  const opts = options.storage ? { host: options, cli: legacyCli } : options
   const {
-    host: orca, cli = call, reviewer = runCodexReadOnlyReview, snapshotter = captureSnapshot, maxWaitPolls = 120
-  } = options.storage ? { host: options, cli: legacyCli } : options
+    host: orca, cli = call, reviewer = runCodexReadOnlyReview, snapshotter = captureSnapshot,
+    localTestRunner = runLocalTestCommand, waitTimeoutSec = 5
+  } = opts
+  const maxWaitPolls = opts.maxWaitPolls ?? Math.max(120, Math.ceil(1800 / waitTimeoutSec))
   const running = new Map()
   const locks = new Set()
+  const sessionWaiters = new Map()
   const host = (method, params = {}) => orca.host.call(method, params)
   const load = async id => (await orca.storage.get(keyOf(id))) ?? undefined
 
@@ -301,9 +373,16 @@ export function createDispatcher(options, legacyCli) {
       : ['suspended', 'uncertain', 'waiting'].includes(job.state) ? 'warning'
       : job.state === 'failed' ? 'danger'
       : busy(job) ? 'accent' : 'neutral'
+    const icon = job.state === 'done' ? 'check'
+      : ['suspended', 'uncertain', 'waiting'].includes(job.state) ? 'bell'
+      : job.state === 'failed' ? 'warning'
+      : 'bot'
     await host('statusBar.update', { id: 'progress', text: names[job.agent] + ' · ' + labels[job.state],
-      tooltip: 'MultiAgent · 最近更新的任务', tone
+      tooltip: 'MultiAgent · 最近更新的任务', icon, tone
     }).catch(() => orca.log('状态栏更新失败。'))
+    if (['done', 'failed', 'suspended', 'released'].includes(job.state)) {
+      await recordTaskHistory(orca.storage, { id, branch: job.branch || '' }, keyOf(id), job).catch(() => {})
+    }
     return job
   }
 
@@ -415,6 +494,20 @@ export function createDispatcher(options, legacyCli) {
     return result.outcome.sessionId
   }
 
+  async function openChatWithRotation(ws, agent, effort, attemptedAccounts) {
+    try {
+      return { sessionId: await openChat(ws, agent, effort), accountRotated: '' }
+    } catch (err) {
+      if (attemptedAccounts && isQuotaError(err)) {
+        const rotated = await tryRotateAccount({ cli, agent, attemptedAccounts })
+        if (rotated.rotated) {
+          return { sessionId: await openChat(ws, agent, effort), accountRotated: rotated.label }
+        }
+      }
+      throw err
+    }
+  }
+
   async function inspectTree(ws) {
     const { worktree: tree } = await cli('worktree', 'show', '--worktree', 'id:' + ws.id)
     return tree
@@ -435,7 +528,7 @@ export function createDispatcher(options, legacyCli) {
     return { ok, sameWorktree }
   }
 
-  async function verifySendOwnership(ws, job, expectedTreeDigest) {
+  async function verifySendOwnership(ws, job, expectedTreeDigest, execWs = ws) {
     const coord = getCoord()
     const seq0 = coord.jobWriteSeq.get(job.id) ?? 0
     const invalidated = () => coord.activeJobs.has(job.id) || coord.pendingUncertain.has(job.id) ||
@@ -448,9 +541,9 @@ export function createDispatcher(options, legacyCli) {
       sameCheckout(ws, saved)
     if (!owned) return { ok: false, reason: 'stale' }
     if (expectedTreeDigest) {
-      const preSend = await snapshotter(ws.path)
+      const preSend = await snapshotter(execWs.path)
       if (invalidated()) return { ok: false, reason: 'stale' }
-      if (!matchesSnapshotBranch(preSend, ws)) return { ok: false, reason: 'targetChanged', sameWorktree: true }
+      if (!matchesSnapshotBranch(preSend, execWs)) return { ok: false, reason: 'targetChanged', sameWorktree: true }
       if (snapshotDigest(preSend) !== expectedTreeDigest) return { ok: false, reason: 'drift' }
     }
     const target = await checkTarget(ws, job.id)
@@ -467,30 +560,61 @@ export function createDispatcher(options, legacyCli) {
     return sent.receipt.requestId
   }
 
-  async function readTurnReply({ sessionId, agent, mode, collab, promptHash, allowLimited = false, readLimit }) {
+  async function readTurnReply({ sessionId, agent, mode, collab, promptHash, allowLimited = false, readLimit, stepOverride }) {
     const collabMode = isCollabJob({ mode, collab })
     if (collabMode && !hasValidCollab({ collab })) return
-    const chat = await cli('agent', 'read', '--id', 'orca_session_id:' + sessionId, '--limit', readLimit || (collabMode ? '100' : '40'))
+    const activeStep = stepOverride ?? (collabMode ? collab.steps.at(-1) : null)
+    const reused = Boolean(activeStep?.reusedSession && Number.isInteger(activeStep.turnIndex) && activeStep.turnIndex >= 2)
+    const limit = readLimit || (reused ? '120' : collabMode ? '100' : '40')
+    const chat = await cli('agent', 'read', '--id', 'orca_session_id:' + sessionId, '--limit', limit)
     if (chat.state !== 'done' || chat.agent !== agent || chat.orcaSessionId !== sessionId) return
     if (chat.limited && !collabMode && !allowLimited) return
     const messages = chat.entries.filter(e => e.kind === 'message')
     const users = messages.filter(e => e.role === 'user')
     const answer = messages.findLast(e => e.role === 'assistant')
-    if (users.length !== 1 || users[0].shortened) return
-    const expectedHash = collabMode ? collab.steps.at(-1)?.promptHash : promptHash
+    const targetUser = reused
+      ? (chat.limited ? users[users.length - 1] : users[activeStep.turnIndex - 1])
+      : users[0]
+    const validUserCount = reused
+      ? (chat.limited ? (users.length >= 1 && users.length <= activeStep.turnIndex) : users.length === activeStep.turnIndex)
+      : users.length === 1
+    if (!validUserCount || !targetUser || targetUser.shortened) return
+    const expectedHash = stepOverride ? stepOverride.promptHash : (collabMode ? activeStep?.promptHash : promptHash)
     if ((collabMode || mode === 'single') && !isSha256(expectedHash)) return
-    if (expectedHash && sha256(users[0].text || '') !== expectedHash) return
-    if (!answer?.text?.trim() || answer.shortened || messages.indexOf(answer) < messages.indexOf(users[0])) return
-    return { goal: users[0].text || '', reply: answer.text }
+    if (expectedHash && sha256(targetUser.text || '') !== expectedHash) return
+    if (!answer?.text?.trim() || answer.shortened || messages.lastIndexOf(answer) < messages.lastIndexOf(targetUser)) return
+    return { goal: targetUser.text || '', reply: answer.text, entryCount: chat.entries.length, limited: Boolean(chat.limited) }
   }
 
-  async function waitTurn({ id: jobId, requestId, sessionId, collab }, onTimeout) {
-    const coord = getCoord()
-    if (jobId) coord.activeNativeWaits.add(jobId)
+  async function waitTurn({ id: jobId, requestId, sessionId, collab, worktreeId }, onTimeout) {
+    incNativeWait(jobId)
+    let waitSettled = false
+    let attentionQueued = false
+    let attentionChain = Promise.resolve()
+    const enqueueTimeout = (state, note) => {
+      if (!onTimeout || waitSettled) return Promise.resolve()
+      const run = attentionChain.then(async () => {
+        if (waitSettled) return
+        await onTimeout(state, note)
+      })
+      attentionChain = run.catch(() => {})
+      return run
+    }
+    if (sessionId && onTimeout) {
+      sessionWaiters.set(sessionId, {
+        worktreeId,
+        jobId,
+        onAttention: () => {
+          if (attentionQueued || waitSettled) return
+          attentionQueued = true
+          void enqueueTimeout('waiting', '请在原生聊天中处理提问或权限。').catch(() => {})
+        }
+      })
+    }
     let timeouts = 0
     try {
       for (;;) {
-        const reply = await cli('agent', 'wait', requestId, '--timeout', '15')
+        const reply = await cli('agent', 'wait', requestId, '--timeout', String(waitTimeoutSec))
         if (reply.requestId !== requestId || reply.orcaSessionId !== sessionId) {
           throw new Error('回执与当前会话不匹配，请在 Orca 核对。')
         }
@@ -499,10 +623,19 @@ export function createDispatcher(options, legacyCli) {
           if (++timeouts >= maxWaitPolls) {
             throw new Error('等待原生会话完成超时，请先在聊天中确认状态后解除占用。')
           }
-          await onTimeout(reply.blockedOn ? 'waiting' : 'running',
-            reply.blockedOn ? '请在原生聊天中处理提问或权限。' : '请在原生聊天中查看进度。')
+          let needsAttention = Boolean(reply.blockedOn)
+          if (!needsAttention && worktreeId) {
+            const listed = await host('workspace.list', { includeStatus: true }).catch(() => null)
+            const row = listed?.workspaces?.find(w => w.id === worktreeId)
+            if (row?.status?.state === 'permission') needsAttention = true
+          }
+          if (!needsAttention) attentionQueued = false
+          await enqueueTimeout(needsAttention ? 'waiting' : 'running',
+            needsAttention ? '请在原生聊天中处理提问或权限。' : '请在原生聊天中查看进度。')
           continue
         }
+        waitSettled = true
+        await attentionChain
         if (reply.status === 'done' && reply.turn === 'own') {
           return reply.outcome === 'success' ? null : '本轮未成功，请在聊天中查看原因。'
         }
@@ -510,7 +643,10 @@ export function createDispatcher(options, legacyCli) {
         throw new Error('无法确认本轮执行结果，请先核对原生聊天。')
       }
     } finally {
-      if (jobId) coord.activeNativeWaits.delete(jobId)
+      waitSettled = true
+      if (sessionId) sessionWaiters.delete(sessionId)
+      await attentionChain.catch(() => {})
+      decNativeWait(jobId)
     }
   }
 
@@ -568,7 +704,7 @@ export function createDispatcher(options, legacyCli) {
 
   async function monitor(ws, job) {
     try {
-      const failure = await waitTurn(job, async (state, note) => {
+      const failure = await waitTurn({ ...job, worktreeId: ws.id }, async (state, note) => {
         const target = await checkTarget(ws, job.id)
         if (!target.ok) {
           await persistBranchUncertain(ws, job, target.sameWorktree)
@@ -593,7 +729,7 @@ export function createDispatcher(options, legacyCli) {
 
   async function launch(ws, job, text) {
     try {
-      const sessionId = await openChat(ws, job.agent, job.effort)
+      const { sessionId } = await openChatWithRotation(ws, job.agent, job.effort, new Set())
       const target = await checkTarget(ws, job.id)
       if (!target.ok) {
         return await commit(ws.id, job.id, job.rev ?? 0, { ...job, state: 'failed', note: '工作树已变化，任务没有发送。' })
@@ -621,12 +757,27 @@ export function createDispatcher(options, legacyCli) {
     await monitor(ws, job)
   }
 
+  function targetWorkspaceOf(ws, job) {
+    const iw = job?.collab?.isolatedWorktree
+    if (job?.collab?.isolation === 'worktree' && iw?.id && iw?.path && iw?.branch) {
+      return { ...ws, id: iw.id, instance: iw.instance || ws.instance, branch: iw.branch, path: iw.path }
+    }
+    return ws
+  }
+
   async function collaborate(ws, initial, input) {
     let job = structuredClone(initial)
+    let execWs = targetWorkspaceOf(ws, job)
     let reviewBase
     let prompt = typeof input === 'string' ? input : input?.prompt
     let decision = typeof input === 'object' ? input?.decision : undefined
-    let expectedTreeDigest = initial.suspendedDigest || (initial.baseline && initial.collab.stage === 'planning' ? snapshotDigest(initial.baseline) : null)
+    const requestedPreviewUrl = typeof input === 'object' ? input?.previewUrl : undefined
+    let expectedTreeDigest = initial.suspendedDigest || (initial.baseline && (initial.collab.stage === 'planning' || initial.collab.fastTrack) ? snapshotDigest(initial.baseline) : null)
+    const attemptedAccounts = new Map()
+    const accountsFor = role => {
+      if (!attemptedAccounts.has(role)) attemptedAccounts.set(role, new Set())
+      return attemptedAccounts.get(role)
+    }
     const secrets = () => [prompt, decision]
 
     async function guard() {
@@ -649,7 +800,7 @@ export function createDispatcher(options, legacyCli) {
     async function recoverPromptFromPlanning() {
       if (prompt) return
       const planStep = job.collab?.steps?.[0]
-      if (!planStep || planStep.role !== 'antigravity' || !planStep.sessionId || !isSha256(planStep.promptHash)) return
+      if (!planStep || planStep.role !== 'antigravity' || planStep.stage !== 'planning' || !planStep.sessionId || !isSha256(planStep.promptHash)) return
       let turn = null
       for (let i = 0; i < 2 && !turn; i++) {
         turn = await readTurnReply({
@@ -695,28 +846,183 @@ export function createDispatcher(options, legacyCli) {
         sessionId: stopped ? job.sessionId : undefined })
     }
 
+    async function runParallelShards() {
+      const shards = job.collab.plan.shards
+      const devRole = job.collab.developerRole || job.collab.currentRole || 'dsh'
+      const pendingIntent = intent(devRole, 1, 'developing')
+      const initialStatuses = shards.map(s => ({ id: s.id, status: 'running', changedFiles: [], summary: '' }))
+      const step = {
+        role: devRole, round: 1, stage: 'developing', sessionId: null, requestId: null,
+        intentId: pendingIntent.intentId, startedAt: pendingIntent.at, finishedAt: null,
+        status: 'running', summary: ''
+      }
+      const collab = { ...job.collab, stage: 'developing', shardStatuses: initialStatuses, steps: [...job.collab.steps, step] }
+      await persist({ ...job, collab, sessionId: undefined, pendingIntent, state: 'running', note: '并行分片开发中' })
+      await guard()
+
+      const createdChildren = []
+      try {
+        const settled = await Promise.allSettled(shards.map(async shard => {
+          const child = await createChildWorktree({
+            cli, snapshotter, parentWs: ws, parentHead: job.collab.isolatedWorktree.baseHead,
+            jobId: job.id, suffix: 's-' + shard.id
+          })
+          createdChildren.push(child.ws.id)
+          const text = buildShardDeveloperPrompt({ shard, testCommand: job.collab.plan.testCommand })
+          const { sessionId } = await openChatWithRotation(child.ws, devRole, undefined, accountsFor(devRole))
+          const requestId = await sendTurn(sessionId, text)
+          const failure = await waitTurn({ id: job.id, requestId, sessionId, collab: true, worktreeId: child.ws.id }, async () => {
+            await guard()
+          })
+          if (failure) throw new Error(`分片 ${shard.id}：${failure}`)
+          const answer = await readTurnReply({
+            sessionId, agent: devRole, mode: 'single', promptHash: sha256(text), allowLimited: true, readLimit: '100'
+          })
+          if (!answer) throw new Error(`分片 ${shard.id} 回复无法核验。`)
+          const current = await snapshotter(child.ws.path)
+          const changes = verifyDeveloperChanges(child.baseline, current, shard.allowedPaths)
+          if (!changes.ok) throw new Error(`分片 ${shard.id}：${changes.reason}`)
+          return {
+            shard,
+            childPath: child.ws.path,
+            changedFiles: changes.changedFiles,
+            summary: capTail(sanitizeText(answer.reply, secrets()), 180)
+          }
+        }))
+
+        await guard()
+        const statuses = []
+        const failures = []
+        const okShards = []
+        for (let i = 0; i < shards.length; i++) {
+          const r = settled[i]
+          if (r.status === 'fulfilled') {
+            okShards.push(r.value)
+            statuses.push({ id: shards[i].id, status: 'done', changedFiles: r.value.changedFiles, summary: r.value.summary })
+          } else {
+            const msg = r.reason instanceof StaleJob ? null : (r.reason?.message || '分片开发失败')
+            if (r.reason instanceof StaleJob) throw r.reason
+            failures.push(msg)
+            statuses.push({ id: shards[i].id, status: 'failed', changedFiles: [], summary: capHead(sanitizeText(msg, secrets()), 180) })
+          }
+        }
+        if (failures.length) {
+          return await finishStep(suspend({ ...job.collab, shardStatuses: statuses }, failures.join('；')))
+        }
+        let mergedSnap = job.baseline
+        let allChanged = []
+        for (const item of okShards) {
+          const merged = await mergeShardIntoPrimary({
+            primaryPath: execWs.path,
+            shardPath: item.childPath,
+            changedFiles: item.changedFiles,
+            shardAllowedPaths: item.shard.allowedPaths,
+            rootAllowedPaths: job.collab.plan.allowedPaths,
+            primaryBaseline: job.baseline,
+            snapshotter
+          })
+          mergedSnap = merged.snapshot
+          allChanged = merged.changedFiles
+        }
+        reviewBase = mergedSnap
+        const combinedSummary = statuses.map(s => `${s.id}(${s.changedFiles.length})`).join('、')
+        return await finishStep(
+          afterDevelopment({ ...job.collab, shardStatuses: statuses }, { ok: true, changedFiles: allChanged }),
+          '并行分片已完成：' + combinedSummary
+        )
+      } finally {
+        await Promise.all(createdChildren.map(childId => cleanupChildWorktree({ cli, childId })))
+      }
+    }
+
     async function beginStep() {
       const { currentRole: role, round } = job.collab
       const stage = job.collab.stage === 'reworking' ? 'developing' : job.collab.stage
+      if (stage === 'developing' && round === 1 && job.collab.isolation === 'worktree' &&
+          Array.isArray(job.collab.plan?.shards) && job.collab.plan.shards.length >= 2) {
+        return runParallelShards()
+      }
       const review = stage === 'reviewing'
-      const text = review ? null
-        : stage === 'planning' ? buildPlannerPrompt({ prompt })
-        : buildDeveloperPrompt({ ...job.collab.plan, round, findings: job.collab.lastVerdict?.findings, decision })
-      const sessionId = review ? null : await openChat(ws, role)
+      let text = null
+      let sessionId = null
+      let reusedSession = false
+      let turnIndex
+      let rolledOver = false
+      let accountRotated = ''
+
+      if (!review) {
+        if (stage === 'planning') {
+          const fingerprint = await loadProjectFingerprint(orca.storage, ws).catch(() => null)
+          text = buildPlannerPrompt({
+            prompt,
+            fingerprint,
+            allowShards: job.collab.isolation === 'worktree',
+            previewUrl: requestedPreviewUrl
+          })
+          const opened = await openChatWithRotation(execWs, role, undefined, accountsFor(role))
+          sessionId = opened.sessionId
+          accountRotated = opened.accountRotated
+        } else {
+          if (job.collab.reuseSession && round >= 2) {
+            const deltaText = buildDeltaDeveloperPrompt({
+              plan: job.collab.plan, round,
+              findings: job.collab.lastVerdict?.findings,
+              changedFiles: job.collab.changedFiles,
+              decision
+            })
+            const decisionReuse = shouldReuseDevSession(job.collab.devSession, role, Buffer.byteLength(deltaText))
+            if (decisionReuse.reuse) {
+              reusedSession = true
+              turnIndex = (job.collab.devSession.turnCount ?? 1) + 1
+              sessionId = job.collab.devSession.sessionId
+              text = deltaText
+            } else {
+              rolledOver = Boolean(job.collab.devSession?.sessionId)
+              text = buildDeveloperPrompt({
+                ...job.collab.plan, round,
+                findings: capFindings(job.collab.lastVerdict?.findings),
+                decision,
+                rollover: true
+              })
+              const opened = await openChatWithRotation(execWs, role, undefined, accountsFor(role))
+              sessionId = opened.sessionId
+              accountRotated = opened.accountRotated
+            }
+          } else {
+            text = buildDeveloperPrompt({
+              ...job.collab.plan, round,
+              findings: job.collab.lastVerdict?.findings,
+              decision
+            })
+            const opened = await openChatWithRotation(execWs, role, undefined, accountsFor(role))
+            sessionId = opened.sessionId
+            accountRotated = opened.accountRotated
+          }
+        }
+      }
+
       const pendingIntent = intent(role, round, stage)
       const step = {
         role, round, stage, sessionId, requestId: null, intentId: pendingIntent.intentId,
         ...(text ? { promptHash: sha256(text) } : {}),
+        ...(reusedSession ? { reusedSession: true, turnIndex } : {}),
+        ...(rolledOver ? { rolledOver: true } : {}),
+        ...(accountRotated ? { accountRotated } : {}),
         startedAt: pendingIntent.at, finishedAt: null, status: review ? 'running' : 'sending', summary: ''
       }
-      const collab = { ...job.collab, stage, steps: [...job.collab.steps, step] }
+      const collab = {
+        ...job.collab,
+        stage,
+        ...(accountRotated ? { accountRotations: (job.collab.accountRotations ?? 0) + 1 } : {}),
+        steps: [...job.collab.steps, step]
+      }
       await persist({ ...job, collab, sessionId: sessionId ?? undefined, pendingIntent,
         state: review ? 'running' : 'sending', note: stageLabels[stage] })
       if (review) {
         await guard()
         return
       }
-      const ownCheck = await verifySendOwnership(ws, job, expectedTreeDigest)
+      const ownCheck = await verifySendOwnership(ws, job, expectedTreeDigest, execWs)
       if (!ownCheck.ok) {
         if (ownCheck.reason === 'drift') {
           const reason = stage === 'planning' ? '发送规划指令前工作树已发生变化。' : '发送开发指令前工作树已发生变化。'
@@ -735,7 +1041,7 @@ export function createDispatcher(options, legacyCli) {
     async function finishNativeTurn() {
       let failure
       try {
-        failure = await waitTurn(job, async (state, note) => {
+        failure = await waitTurn({ ...job, worktreeId: execWs.id }, async (state, note) => {
           if (job.state === state) await guard()
           else await persist({ ...job, state, note })
         })
@@ -753,13 +1059,13 @@ export function createDispatcher(options, legacyCli) {
         let nextCollab = job.collab
         let reason = failure || readError || '无法核验完整的单轮回复。'
         if (nextCollab.stage === 'planning' && job.baseline) {
-          const current = await snapshotter(ws.path).catch(() => null)
+          const current = await snapshotter(execWs.path).catch(() => null)
           if (current && !equalSnapshots(job.baseline, current)) {
             nextCollab = { ...nextCollab, changedFiles: diffSnapshotPaths(job.baseline, current) }
             reason = reason + '（且规划期间工作树已改变）'
           }
         } else if (nextCollab.stage === 'developing' && nextCollab.plan) {
-          const current = await snapshotter(ws.path).catch(() => null)
+          const current = await snapshotter(execWs.path).catch(() => null)
           if (current) {
             const changes = verifyDeveloperChanges(job.baseline, current, nextCollab.plan.allowedPaths)
             nextCollab = { ...nextCollab, changedFiles: changes.changedFiles }
@@ -768,8 +1074,8 @@ export function createDispatcher(options, legacyCli) {
         }
         return finishStep(suspend(nextCollab, reason))
       }
-      const current = await snapshotter(ws.path)
-      if (!matchesSnapshotBranch(current, ws)) {
+      const current = await snapshotter(execWs.path)
+      if (!matchesSnapshotBranch(current, execWs)) {
         await persistBranchUncertain(ws, job, true)
         throw new StaleJob()
       }
@@ -788,17 +1094,25 @@ export function createDispatcher(options, legacyCli) {
           return finishStep(suspend({ ...collab, changedFiles: diffSnapshotPaths(baseline, current) }, '规划期间工作树已改变。'))
         }
         expectedTreeDigest = snapshotDigest(current)
-        const next = afterPlanning(collab, answer.reply, prompt)
+        let next = afterPlanning(collab, answer.reply, prompt)
+        if (requestedPreviewUrl && !next.plan.previewUrl) {
+          next = { ...next, plan: { ...next.plan, previewUrl: validatePreviewUrl(requestedPreviewUrl) } }
+        }
         return finishStep(next, next.plan.goal)
       }
       await recoverPromptFromPlanning()
       let sentDev
       try { sentDev = JSON.parse(answer.goal.split('\n').at(-1)) } catch {}
-      const planMatchesSent = !!sentDev && sentDev.round === collab.round &&
-        isDeepStrictEqual(
-          { goal: sentDev.goal, allowedPaths: sentDev.allowedPaths, acceptanceCriteria: sentDev.acceptanceCriteria, testCommand: sentDev.testCommand },
-          collab.plan
-        )
+      const planMatchesSent = !!sentDev && sentDev.round === collab.round && (
+        (sentDev.delta === true || typeof sentDev.planDigest === 'string')
+          ? (sentDev.planDigest === planDigest(collab.plan) &&
+             sentDev.testCommand === collab.plan.testCommand &&
+             isDeepStrictEqual(sentDev.allowedPaths, collab.plan.allowedPaths))
+          : isDeepStrictEqual(
+              { goal: sentDev.goal, allowedPaths: sentDev.allowedPaths, acceptanceCriteria: sentDev.acceptanceCriteria, testCommand: sentDev.testCommand },
+              { goal: collab.plan.goal, allowedPaths: collab.plan.allowedPaths, acceptanceCriteria: collab.plan.acceptanceCriteria, testCommand: collab.plan.testCommand }
+            )
+      )
       if (!planMatchesSent) {
         return finishStep(suspend({ ...collab, changedFiles: diffSnapshotPaths(baseline, current) }, '任务规划记录与实际执行上下文不一致，已挂起。'))
       }
@@ -814,57 +1128,292 @@ export function createDispatcher(options, legacyCli) {
         }
       }
       reviewBase = current
+      const step = collab.steps.at(-1)
+      let nextCollab = collab
+      if (collab.reuseSession) {
+        const prevDev = collab.devSession
+        const reused = Boolean(step?.reusedSession)
+        nextCollab = {
+          ...collab,
+          devSession: {
+            sessionId: job.sessionId,
+            role: job.agent,
+            turnCount: step?.turnIndex || 1,
+            entryCount: answer.entryCount ?? 2,
+            promptBytes: (reused && prevDev ? prevDev.promptBytes : 0) + Buffer.byteLength(answer.goal || ''),
+            limited: Boolean(answer.limited),
+            rollovers: (prevDev?.rollovers ?? 0) + (step?.rolledOver ? 1 : 0)
+          }
+        }
+      }
       const summary = capTail(sanitizeText(answer.reply, secrets()), STEP_SUMMARY_LIMIT)
-      return finishStep(afterDevelopment(collab, changes), changes.ok ? summary : changes.reason)
+      return finishStep(afterDevelopment(nextCollab, changes), changes.ok ? summary : changes.reason)
+    }
+
+    async function recoverDecisionForAdjudicated() {
+      if (decision || !job.collab?.adjudicated) return true
+      const devStep = [...(job.collab.steps || [])].reverse()
+        .find(s => s.stage === 'developing' && s.round === job.collab.round && s.sessionId && isSha256(s.promptHash))
+      if (!devStep) return false
+      const turn = await readTurnReply({
+        sessionId: devStep.sessionId,
+        agent: devStep.role,
+        mode: 'collab',
+        collab: job.collab,
+        stepOverride: devStep,
+        allowLimited: true,
+        readLimit: '120'
+      }).catch(() => null)
+      if (!turn?.goal) return false
+      try {
+        const parsed = JSON.parse(turn.goal.split('\n').at(-1))
+        if (typeof parsed?.decision === 'string' && parsed.decision.trim()) {
+          decision = parsed.decision.trim()
+          return true
+        }
+      } catch {}
+      return false
+    }
+
+    async function runFallbackReview({ inputData, browserEvidence }) {
+      const localTest = await localTestRunner({
+        worktreePath: execWs.path,
+        testCommand: job.collab.plan.testCommand
+      })
+      await guard()
+      const afterTestSnap = await snapshotter(execWs.path).catch(() => null)
+      if (!afterTestSnap || !matchesSnapshotBranch(afterTestSnap, execWs) || !equalSnapshots(reviewBase, afterTestSnap)) {
+        throw Object.assign(new Error('降级验收期间测试命令修改了工作树文件，已挂起。'), { code: 'fallback_drift' })
+      }
+      const fbPrompt = buildFallbackReviewerPrompt({ ...inputData, localTest, browserEvidence })
+      const fbPromptHash = sha256(fbPrompt)
+      const { sessionId } = await openChatWithRotation(execWs, 'antigravity', undefined, accountsFor('antigravity'))
+      const fbIntent = intent('antigravity', job.collab.round, 'reviewing')
+      await persist({
+        ...job,
+        sessionId,
+        pendingIntent: fbIntent,
+        state: 'sending',
+        note: '正在发送降级验收请求。',
+        collab: updateStep(job.collab, { sessionId, intentId: fbIntent.intentId, promptHash: fbPromptHash, status: 'sending' })
+      })
+      const ownCheck = await verifySendOwnership(ws, job, snapshotDigest(reviewBase), execWs)
+      if (!ownCheck.ok) {
+        if (ownCheck.reason === 'drift') {
+          throw Object.assign(new Error('降级验收发送前工作树发生漂移，已挂起。'), { code: 'fallback_drift' })
+        }
+        if (ownCheck.reason === 'targetChanged') {
+          await persistBranchUncertain(ws, job, ownCheck.sameWorktree)
+        }
+        throw new StaleJob()
+      }
+      let requestId
+      try {
+        requestId = await sendTurn(sessionId, fbPrompt)
+      } catch (err) {
+        throw Object.assign(err instanceof Error ? err : new Error(String(err)), { uncertain: true })
+      }
+      await persist({
+        ...job,
+        requestId,
+        pendingIntent: null,
+        state: 'running',
+        note: 'Antigravity 降级验收中',
+        collab: updateStep(job.collab, { requestId, status: 'running' })
+      })
+      let failure
+      try {
+        failure = await waitTurn({ id: job.id, requestId, sessionId, collab: true, worktreeId: execWs.id }, async (state, note) => {
+          if (job.state === state) await guard()
+          else await persist({ ...job, state, note })
+        })
+      } catch (err) {
+        if (err instanceof StaleJob) throw err
+        throw Object.assign(err instanceof Error ? err : new Error(String(err)), { uncertain: true })
+      }
+      if (failure) throw new Error(failure)
+      const reply = await readTurnReply({
+        sessionId, agent: 'antigravity', mode: 'single', promptHash: fbPromptHash,
+        allowLimited: true, readLimit: '100'
+      })
+      if (!reply) throw new Error(invalidReview)
+      return reconcileFallbackVerdict({
+        rawReply: reply.reply,
+        taskId: inputData.taskId,
+        round: inputData.round,
+        testCommand: job.collab.plan.testCommand,
+        localTest
+      })
     }
 
     async function review() {
       const { collab, id: taskId } = job
-      const input = { ...collab.plan, taskId, round: collab.round, changedFiles: collab.changedFiles, decision }
-      let result, reviewError
+      await recoverPromptFromPlanning()
+      if (collab.adjudicated && !(await recoverDecisionForAdjudicated())) {
+        return finishStep(suspend(collab, '无法核验定向返工裁决上下文，请查看改动后人工处理。'))
+      }
+      if (!reviewBase) {
+        const current = await snapshotter(execWs.path)
+        if (!matchesSnapshotBranch(current, execWs) ||
+            (job.suspendedDigest && snapshotDigest(current) !== job.suspendedDigest)) {
+          return finishStep(suspend(collab, '挂起期间工作树快照已变化，无法继续验收。'))
+        }
+        reviewBase = current
+      }
+      let browserEvidence = null
+      let collabWithBrowser = collab
+      if (collab.plan.previewUrl) {
+        browserEvidence = await captureBrowserEvidence({
+          cli, worktreeId: execWs.id, previewUrl: collab.plan.previewUrl
+        })
+        collabWithBrowser = {
+          ...collab,
+          browserCheck: {
+            url: browserEvidence.url,
+            ok: browserEvidence.ok,
+            title: sanitizeText(browserEvidence.title, secrets()),
+            hasErrorOverlay: browserEvidence.hasErrorOverlay,
+            summary: capHead(sanitizeText(browserEvidence.summary, secrets()), 240)
+          }
+        }
+      }
+      const inputData = {
+        ...collab.plan, taskId, round: collab.round, changedFiles: collab.changedFiles, decision,
+        ...(browserEvidence ? { browserEvidence } : {})
+      }
+      let result, reviewError, rotatedAccount = ''
       try {
-        result = await reviewer({ worktreePath: ws.path, prompt: buildReviewerPrompt(input), schema: REVIEW_SCHEMA })
+        if (collab.verifierMode === 'antigravity-fallback') {
+          result = await runFallbackReview({ inputData, browserEvidence })
+        } else {
+          const promptText = buildReviewerPrompt(inputData)
+          try {
+            result = await reviewer({ worktreePath: execWs.path, prompt: promptText, schema: REVIEW_SCHEMA })
+          } catch (err) {
+            if (isQuotaError(err)) {
+              const rot = await tryRotateAccount({ cli, agent: 'codex', attemptedAccounts: accountsFor('codex') })
+              if (rot.rotated) {
+                rotatedAccount = rot.label
+                result = await reviewer({ worktreePath: execWs.path, prompt: promptText, schema: REVIEW_SCHEMA })
+              } else {
+                throw err
+              }
+            } else {
+              throw err
+            }
+          }
+        }
       } catch (error) {
+        if (error instanceof StaleJob) throw error
         reviewError = error
       }
       await guard()
-      await recoverPromptFromPlanning()
-      const afterSnap = await snapshotter(ws.path).catch(() => null)
-      const drifted = !afterSnap || !matchesSnapshotBranch(afterSnap, ws) || !equalSnapshots(reviewBase, afterSnap)
+      const afterSnap = await snapshotter(execWs.path).catch(() => null)
+      const drifted = !afterSnap || !matchesSnapshotBranch(afterSnap, execWs) || !equalSnapshots(reviewBase, afterSnap)
+      collabWithBrowser = { ...job.collab, ...(collabWithBrowser.browserCheck ? { browserCheck: collabWithBrowser.browserCheck } : {}) }
+      if (rotatedAccount) {
+        collabWithBrowser = {
+          ...collabWithBrowser,
+          accountRotations: (collabWithBrowser.accountRotations ?? 0) + 1,
+          steps: updateStep(collabWithBrowser, { accountRotated: rotatedAccount }).steps
+        }
+      }
       if (reviewError) {
-        const baseReason = reviewError.code === 'codex_unavailable' ? 'Codex 只读验收器不可用。'
-          : reviewError instanceof SyntaxError ? invalidReview : reviewError.message
+        if (reviewError.uncertain) {
+          return persist(uncertain(job, reviewError.message))
+        }
+        const isVerifierUnavailable = collab.verifierMode !== 'antigravity-fallback' &&
+          (reviewError.code === 'codex_unavailable' || reviewError.code === 'codex_quota_exceeded' || isQuotaError(reviewError))
+        const baseReason = reviewError.code === 'codex_quota_exceeded' || isQuotaError(reviewError)
+          ? 'Codex 账号额度受限，可授权 Antigravity 降级验收或解除占用。'
+          : reviewError.code === 'codex_unavailable'
+            ? 'Codex 只读验收器不可用，可授权 Antigravity 降级验收或解除占用。'
+            : reviewError instanceof SyntaxError ? invalidReview : reviewError.message
         const reason = drifted ? baseReason + '（且验收期间工作树快照发生漂移）' : baseReason
-        return finishStep(suspend(collab, reason))
+        if (isVerifierUnavailable && !drifted) {
+          const digest = snapshotDigest(afterSnap)
+          expectedTreeDigest = digest
+          return finishStep(suspend(collabWithBrowser, reason, 'verifier_unavailable'), reason, { suspendedDigest: digest })
+        }
+        return finishStep(suspend(collabWithBrowser, reason))
       }
       if (drifted) {
-        return finishStep(suspend(collab, '只读验收期间工作树快照发生漂移。'))
+        return finishStep(suspend(collabWithBrowser, '只读验收期间工作树快照发生漂移。'))
       }
       expectedTreeDigest = snapshotDigest(afterSnap)
-      const next = afterReview(collab, taskId, result)
+      let next = afterReview(collabWithBrowser, taskId, result)
+      if (next.stage === 'done' && browserEvidence && (!browserEvidence.ok || browserEvidence.hasErrorOverlay)) {
+        const uiFinding = 'UI 预览核验未通过：' + browserEvidence.summary
+        const patchedVerdict = { ...next.lastVerdict, verdict: 'FAIL', findings: [uiFinding] }
+        if (next.round >= next.maxRounds) {
+          const code = next.adjudicated ? 'final_limit' : 'rework_limit'
+          next = suspend({ ...next, lastVerdict: patchedVerdict }, uiFinding, code)
+        } else {
+          next = { ...next, round: next.round + 1, stage: 'reworking', currentRole: next.developerRole || 'dsh', lastVerdict: patchedVerdict }
+        }
+      }
+      if (next.stage === 'done' && next.isolatedWorktree) {
+        next = { ...next, isolatedWorktree: { ...next.isolatedWorktree, verifiedDigest: expectedTreeDigest } }
+      }
       const extra = next.stage === 'suspended' && next.suspendedCode === 'rework_limit'
         ? { suspendedDigest: expectedTreeDigest }
         : {}
-      return finishStep(next, next.suspendedReason || next.lastVerdict.summary, extra)
+      await finishStep(next, next.suspendedReason || next.lastVerdict.summary, extra)
+      if (next.stage === 'done' && next.plan) {
+        await saveProjectFingerprint(orca.storage, ws, keyOf(ws.id), next.plan).catch(() => {})
+      }
     }
 
     try {
       await guard()
       if (!job.baseline) {
-        const snap = await snapshotter(ws.path)
-        await guard()
-        if (!matchesSnapshotBranch(snap, ws)) {
-          return await finishStep(suspend(job.collab, 'Git 分支与当前 Orca 工作树不一致。'))
+        if (job.collab.isolation === 'worktree') {
+          const parentSnap = await snapshotter(ws.path)
+          await guard()
+          if (!matchesSnapshotBranch(parentSnap, ws)) {
+            return await finishStep(suspend(job.collab, 'Git 分支与当前 Orca 工作树不一致。'))
+          }
+          const created = await createChildWorktree({
+            cli, snapshotter, parentWs: ws, parentHead: parentSnap.head, jobId: job.id, suffix: 'main'
+          })
+          try {
+            await guard()
+          } catch (err) {
+            await cleanupChildWorktree({ cli, childId: created.ws.id })
+            throw err
+          }
+          execWs = created.ws
+          job.baseline = created.baseline
+          expectedTreeDigest = snapshotDigest(created.baseline)
+          job.collab = {
+            ...job.collab,
+            isolatedWorktree: {
+              id: created.ws.id,
+              instance: created.ws.instance,
+              branch: created.ws.branch,
+              path: created.ws.path,
+              baseHead: created.baseHead,
+              applied: false,
+              cleaned: false
+            }
+          }
+        } else {
+          const snap = await snapshotter(ws.path)
+          await guard()
+          if (!matchesSnapshotBranch(snap, ws)) {
+            return await finishStep(suspend(job.collab, 'Git 分支与当前 Orca 工作树不一致。'))
+          }
+          if (Buffer.byteLength(JSON.stringify(snap)) > BASELINE_LIMIT_BYTES) {
+            return await finishStep(suspend(job.collab, '未提交文件过多，超出插件存储上限，请先清理或提交后再启动协作。'))
+          }
+          job.baseline = snap
+          expectedTreeDigest = snapshotDigest(snap)
         }
-        if (Buffer.byteLength(JSON.stringify(snap)) > BASELINE_LIMIT_BYTES) {
-          return await finishStep(suspend(job.collab, '未提交文件过多，超出插件存储上限，请先清理或提交后再启动协作。'))
-        }
-        job.baseline = snap
-        expectedTreeDigest = snapshotDigest(snap)
       }
       while (!['done', 'suspended', 'uncertain'].includes(job.state)) {
         if (!job.requestId) await beginStep()
         if (['done', 'suspended', 'uncertain'].includes(job.state)) break
+        if (job.state === 'starting') { await guard(); continue }
         if (job.collab.stage === 'reviewing') await review()
         else await finishNativeTurn()
         if (job.state === 'starting') await guard()
@@ -916,8 +1465,17 @@ export function createDispatcher(options, legacyCli) {
       const ws = await context()
       observeCheckout(ws)
       if (!same(ws, req)) throw new Error('工作区已变化，请刷新。')
-      await cli('file', 'open-changed', '--worktree', 'id:' + ws.id, '--mode', 'diff', '--focus')
+      const job = currentJob(ws, await load(ws.id))
+      const iw = job?.collab?.isolatedWorktree
+      const targetId = iw?.id && !iw.applied && !iw.cleaned ? iw.id : ws.id
+      await cli('file', 'open-changed', '--worktree', 'id:' + targetId, '--mode', 'diff', '--focus')
       return { ok: true }
+    },
+    onAgentStatusChanged(payload) {
+      if (!payload?.sessionId) return
+      if (payload.state === 'waiting' || payload.state === 'blocked') {
+        sessionWaiters.get(payload.sessionId)?.onAttention?.()
+      }
     },
     async inspect() {
       const ws = await context()
@@ -960,7 +1518,7 @@ export function createDispatcher(options, legacyCli) {
               notePendingUncertain(job.id, '工作树已变化，请核对原任务后解除占用。')
             }
           }
-          const activeInProcess = !!job && (running.has(ws.id) || coord.recoveredActive.has(job.id) || coord.activeNativeWaits.has(job.id))
+          const activeInProcess = !!job && (running.has(ws.id) || coord.recoveredActive.has(job.id) || hasNativeWait(job.id))
           const needsRecovery = busy(job) && !activeInProcess &&
             job.state !== 'uncertain' && !isValidSuspended(job)
           if (!needsCheckoutLock && !needsRecovery) break
@@ -992,16 +1550,19 @@ export function createDispatcher(options, legacyCli) {
               raw = job || raw
               return
             }
-            if (running.has(ws.id) || coord.recoveredActive.has(job.id) || coord.activeNativeWaits.has(job.id)) return
+            if (running.has(ws.id) || coord.recoveredActive.has(job.id) || hasNativeWait(job.id)) return
             const collabMode = isCollabJob(job)
             const validCollab = hasValidCollab(job)
             const step = validCollab ? job.collab.steps.at(-1) : undefined
             const tainted = coord.taintedJobs.has(job.id) || coord.pendingUncertain.has(job.id) ||
               (job.instance && job.branch && hasOtherInspectCheckout(ws.id, job.instance + '\0' + job.branch))
+            const isolatedReady = job.collab?.isolation !== 'worktree' ||
+              Boolean(job.collab.isolatedWorktree?.id && job.collab.isolatedWorktree?.path && job.collab.isolatedWorktree?.branch)
             const resumable = !tainted && job.requestId && !job.pendingIntent && (
               collabMode
-                ? (validCollab && job.baseline && job.sessionId &&
+                ? (validCollab && isolatedReady && job.baseline && job.sessionId &&
                   job.agent !== 'codex' && job.agent === job.collab.currentRole &&
+                  job.collab.stage !== 'reviewing' &&
                   step?.status === 'running' && step.requestId === job.requestId && step.sessionId === job.sessionId &&
                   step.round === job.collab.round && step.stage === job.collab.stage && step.role === job.agent &&
                   isSha256(step.promptHash))
@@ -1028,7 +1589,17 @@ export function createDispatcher(options, legacyCli) {
         leaveInspect()
       }
       const { path, ...workspace } = ws
-      return { ...workspace, rev: raw?.rev ?? 0, ...(job ? { job: visible(job) } : {}) }
+      const [fingerprint, history] = await Promise.all([
+        loadProjectFingerprint(orca.storage, ws).catch(() => null),
+        loadTaskHistory(orca.storage, ws.id).catch(() => [])
+      ])
+      return {
+        ...workspace,
+        rev: raw?.rev ?? 0,
+        ...(job ? { job: visible(job) } : {}),
+        ...(fingerprint ? { fingerprint } : {}),
+        ...(history.length ? { history } : {})
+      }
     },
     async submit(input, ctx) {
       if (ctx?.signal?.aborted) throw new Error('请求已取消。')
@@ -1046,6 +1617,13 @@ export function createDispatcher(options, legacyCli) {
       if (mode === 'single' && (typeof choice !== 'string' || (choice !== 'auto' && !members.includes(choice)))) {
         throw new Error('未知成员。')
       }
+      const isolation = req?.isolation ?? 'inplace'
+      if (mode === 'collab' && !['inplace', 'worktree'].includes(isolation)) {
+        throw new Error('未知隔离模式。')
+      }
+      const previewUrl = mode === 'collab' && typeof req?.previewUrl === 'string' && req.previewUrl.trim()
+        ? validatePreviewUrl(req.previewUrl)
+        : undefined
       return exclusive(ws.id, async () => {
         if (ctx?.signal?.aborted) throw new Error('请求已取消。')
         const stored = await load(ws.id)
@@ -1058,10 +1636,56 @@ export function createDispatcher(options, legacyCli) {
         if (busy(previous) || ('previous' in req && (previous?.id ?? '') !== req.previous)) {
           throw new Error('任务记录已变化，请刷新。')
         }
-        const pick = mode === 'collab' ? routeCollab(text, ws.available) : route(text, choice, ws.available)
-        if (pick.error) throw new Error(pick.error)
-        if (mode === 'single' && req.expected !== undefined && pick.agent !== req.expected) {
-          throw new Error('可用成员已变化，请刷新后重新选择。')
+        let pick
+        let initialCollabState = null
+        if (mode === 'collab') {
+          const fallbackVerifier = Boolean(req?.fallbackVerifier)
+          const reuseSession = Boolean(req?.reuseSession)
+          if (req?.fastTrack) {
+            const ft = typeof req.fastTrack === 'object' ? req.fastTrack : {}
+            const fp = await loadProjectFingerprint(orca.storage, ws).catch(() => null)
+            const allowedPaths = Array.isArray(ft.allowedPaths) && ft.allowedPaths.length ? ft.allowedPaths : fp?.allowedPaths
+            const testCommand = typeof ft.testCommand === 'string' && ft.testCommand.trim() ? ft.testCommand.trim() : fp?.testCommand
+            const ftPreview = previewUrl || (typeof ft.previewUrl === 'string' && ft.previewUrl.trim()
+              ? validatePreviewUrl(ft.previewUrl)
+              : (req.fastTrack === true ? fp?.previewUrl : undefined))
+            const devRole = ft.developer && members.includes(ft.developer) ? ft.developer : (ws.available.includes('dsh') ? 'dsh' : 'antigravity')
+            const verifierRole = fallbackVerifier ? 'antigravity' : 'codex'
+            if (devRole === 'codex' || devRole === verifierRole) {
+              throw new Error('快速通道开发成员必须与验收成员分离，且不支持 Codex 自开发。')
+            }
+            pick = routeFastTrack(text, ws.available, Boolean(allowedPaths?.length && testCommand), devRole, fallbackVerifier)
+            if (pick.error) throw new Error(pick.error)
+            const goal = capUtf8(text.trim(), 240)
+            initialCollabState = initialFastTrackCollab({
+              goal,
+              allowedPaths,
+              acceptanceCriteria: [goal],
+              testCommand,
+              previewUrl: ftPreview,
+              developer: devRole,
+              isolation,
+              fallbackVerifier,
+              reuseSession
+            })
+          } else {
+            if (fallbackVerifier) {
+              if (!text.trim() || text.length > 8000 || text.includes('\0')) throw new Error('请输入 1 到 8000 个字符的任务。')
+              const basePick = routeCollab(text, [...new Set([...ws.available, 'codex'])])
+              if (basePick.error) throw new Error(basePick.error)
+              pick = { agent: 'antigravity', reason: 'Antigravity 规划 → DSH 开发 → Antigravity 降级验收' }
+            } else {
+              pick = routeCollab(text, ws.available)
+              if (pick.error) throw new Error(pick.error)
+            }
+            initialCollabState = initialCollab({ isolation, reuseSession, fallbackVerifier })
+          }
+        } else {
+          pick = route(text, choice, ws.available)
+          if (pick.error) throw new Error(pick.error)
+          if (req.expected !== undefined && pick.agent !== req.expected) {
+            throw new Error('可用成员已变化，请刷新后重新选择。')
+          }
         }
         let job
         try {
@@ -1069,13 +1693,13 @@ export function createDispatcher(options, legacyCli) {
             id: randomUUID(), agent: pick.agent, createdAt: Date.now(), state: 'starting', status: 'starting',
             ...(pick.effort ? { effort: pick.effort } : {}),
             instance: ws.instance, branch: ws.branch, note: pick.reason, mode, pendingIntent: null,
-            collab: mode === 'collab' ? initialCollab() : null
+            collab: initialCollabState
           }, ctx?.signal, stored ?? null)
         } catch (error) {
           if (error instanceof StaleJob) throw new Error('任务记录已变化，请刷新。')
           throw error
         }
-        track(ws.id, job.collab ? collaborate(ws, job, text) : launch(ws, job, text))
+        track(ws.id, job.collab ? collaborate(ws, job, { prompt: text, previewUrl }) : launch(ws, job, text))
         return visible(job)
       })
     },
@@ -1102,11 +1726,13 @@ export function createDispatcher(options, legacyCli) {
           throw new Error('当前任务状态不支持裁决返工，请刷新。')
         }
         const expectedRev = job.rev ?? 0
-        const pick = routeDecision(decision, ws.available)
+        const devRole = job.collab.developerRole || 'dsh'
+        const pick = routeDecision(decision, ws.available, devRole, job.collab.verifierMode === 'antigravity-fallback')
         if (pick.error) throw new Error(pick.error)
-        const current = await snapshotter(ws.path)
+        const targetWs = targetWorkspaceOf(ws, job)
+        const current = await snapshotter(targetWs.path)
         if (ctx?.signal?.aborted) throw new Error('请求已取消。')
-        if (!matchesSnapshotBranch(current, ws)) {
+        if (!matchesSnapshotBranch(current, targetWs)) {
           throw new Error('工作区分支与 Git HEAD 不一致，请刷新。')
         }
         const latest = await load(ws.id)
@@ -1152,7 +1778,7 @@ export function createDispatcher(options, legacyCli) {
         try {
           next = await commit(ws.id, latest.id, expectedRev, {
             ...latest,
-            agent: 'dsh',
+            agent: devRole,
             state: 'starting',
             note: stageLabels.reworking,
             pendingIntent: null,
@@ -1169,6 +1795,134 @@ export function createDispatcher(options, legacyCli) {
         return visible(next)
       })
     },
+    async authorizeFallback(req, ctx) {
+      if (ctx?.signal?.aborted) throw new Error('请求已取消。')
+      const ws = await context()
+      observeCheckout(ws)
+      if (ctx?.signal?.aborted) throw new Error('请求已取消。')
+      if (!same(ws, req)) throw new Error('工作区已变化，请重新确认。')
+      return exclusive(ws.id, async () => {
+        if (ctx?.signal?.aborted) throw new Error('请求已取消。')
+        const coord = getCoord()
+        const job = await load(ws.id)
+        if (ctx?.signal?.aborted) throw new Error('请求已取消。')
+        if (job?.id && (coord.pendingUncertain.has(job.id) || coord.taintedJobs.has(job.id))) {
+          await markUncertain(ws.id, job, coord.pendingUncertain.get(job.id) || '工作树曾在执行期间切换，请核对后解除占用。')
+          throw new Error('工作树曾在执行期间切换，请核对后解除占用。')
+        }
+        if (!job || job.id !== req.jobId || !canAuthorizeFallback(ws, job) || !hasValidCollab(job) ||
+            !job.baseline || !isSha256(job.suspendedDigest)) {
+          throw new Error('当前任务状态不支持降级验收，请刷新。')
+        }
+        const expectedRev = job.rev ?? 0
+        const targetWs = targetWorkspaceOf(ws, job)
+        const current = await snapshotter(targetWs.path)
+        if (ctx?.signal?.aborted) throw new Error('请求已取消。')
+        if (!matchesSnapshotBranch(current, targetWs) || snapshotDigest(current) !== job.suspendedDigest) {
+          throw new Error('挂起期间工作树已发生变化，无法直接继续降级验收。')
+        }
+        const latest = await load(ws.id)
+        if (ctx?.signal?.aborted) throw new Error('请求已取消。')
+        if (latest?.id && (coord.pendingUncertain.has(latest.id) || coord.taintedJobs.has(latest.id))) {
+          await markUncertain(ws.id, latest, coord.pendingUncertain.get(latest.id) || '工作树曾在执行期间切换，请核对后解除占用。')
+          throw new Error('工作树曾在执行期间切换，请核对后解除占用。')
+        }
+        if (!latest || latest.id !== job.id || (latest.rev ?? 0) !== expectedRev || !canAuthorizeFallback(ws, latest) ||
+            !hasValidCollab(latest) || !latest.baseline || !isSha256(latest.suspendedDigest)) {
+          throw new Error('任务记录已变化，请刷新。')
+        }
+        const precheck = verifyDeveloperChanges(latest.baseline, current, latest.collab.plan.allowedPaths)
+        if (!precheck.ok) throw new Error(precheck.reason)
+        const collab = { ...resumeWithFallbackVerifier(latest.collab), changedFiles: precheck.changedFiles }
+        let next
+        try {
+          next = await commit(ws.id, latest.id, expectedRev, {
+            ...latest,
+            agent: 'antigravity',
+            state: 'starting',
+            note: 'Antigravity 降级验收',
+            pendingIntent: null,
+            requestId: undefined,
+            sessionId: undefined,
+            suspendedDigest: snapshotDigest(current),
+            collab
+          }, ctx?.signal, latest)
+        } catch (error) {
+          if (error instanceof StaleJob) throw new Error('任务记录已变化，请刷新。')
+          throw error
+        }
+        track(ws.id, collaborate(ws, next, {}))
+        return visible(next)
+      })
+    },
+    async applyWorktree(req) {
+      const ws = await context()
+      observeCheckout(ws)
+      if (!same(ws, req)) throw new Error('工作区已变化，请刷新。')
+      return exclusive(ws.id, async () => {
+        const job = await load(ws.id)
+        if (!job || job.id !== req.jobId || job.state !== 'done' || !sameCheckout(ws, job) ||
+            !hasValidCollab(job) || job.collab?.stage !== 'done' || !job.collab.isolatedWorktree) {
+          throw new Error('当前任务没有可应用的隔离子工作树改动。')
+        }
+        const iw = job.collab.isolatedWorktree
+        await applyChildChangesToParent({
+          parentWs: ws,
+          isolatedWorktree: iw,
+          changedFiles: job.collab.changedFiles,
+          allowedPaths: job.collab.plan.allowedPaths,
+          snapshotter
+        })
+        const cleaned = await cleanupChildWorktree({ cli, childId: iw.id })
+        const updated = await commit(ws.id, job.id, job.rev ?? 0, {
+          ...job,
+          note: cleaned.cleaned ? '已应用隔离子工作树改动并清理临时子树。' : '已应用隔离子工作树改动（子工作树待手动清理）。',
+          collab: {
+            ...job.collab,
+            isolatedWorktree: { ...iw, applied: true, cleaned: cleaned.cleaned }
+          }
+        })
+        return visible(updated)
+      })
+    },
+    async discardWorktree(req) {
+      const ws = await context()
+      observeCheckout(ws)
+      if (!same(ws, req)) throw new Error('工作区已变化，请刷新。')
+      return exclusive(ws.id, async () => {
+        const job = await load(ws.id)
+        const iw = job?.collab?.isolatedWorktree
+        if (!job || job.id !== req.jobId || !iw?.id || iw.cleaned) {
+          throw new Error('当前没有待清理的隔离子工作树。')
+        }
+        if (busy(job)) {
+          throw new Error('任务仍在运行或挂起，请先解除占用后再清理隔离子工作树。')
+        }
+        const cleaned = await cleanupChildWorktree({ cli, childId: iw.id })
+        if (!cleaned.cleaned) throw new Error(cleaned.error || '清理子工作树失败。')
+        const updated = await commit(ws.id, job.id, job.rev ?? 0, {
+          ...job,
+          collab: { ...job.collab, isolatedWorktree: { ...iw, cleaned: true } }
+        })
+        return visible(updated)
+      })
+    },
+    async exportAudit(req) {
+      const ws = await context()
+      observeCheckout(ws)
+      if (!same(ws, req)) throw new Error('工作区已变化，请刷新。')
+      const [rawJob, history] = await Promise.all([
+        load(ws.id),
+        loadTaskHistory(orca.storage, ws.id).catch(() => [])
+      ])
+      const job = currentJob(ws, rawJob)
+      const safeJob = job ? visible(job) : null
+      const idPart = (safeJob?.id || 'history').slice(0, 8)
+      return {
+        filename: `multiagent-${ws.name}-${idPart}.md`,
+        markdown: formatAuditMarkdown({ ws, job: safeJob, history })
+      }
+    },
     async release(req) {
       const ws = await context()
       observeCheckout(ws)
@@ -1183,8 +1937,16 @@ export function createDispatcher(options, legacyCli) {
         if (!releasable) {
           throw new Error('请先刷新并核对原生会话。')
         }
+        let nextCollab = job.collab
+        const iw = job.collab?.isolatedWorktree
+        if (iw?.id && !iw.cleaned && !iw.applied) {
+          const cleaned = await cleanupChildWorktree({ cli, childId: iw.id })
+          if (cleaned.cleaned) {
+            nextCollab = { ...job.collab, isolatedWorktree: { ...iw, cleaned: true } }
+          }
+        }
         try {
-          await commit(ws.id, job.id, job.rev ?? 0, { ...job, state: 'released', pendingIntent: null, note: '已由用户核对。' })
+          await commit(ws.id, job.id, job.rev ?? 0, { ...job, collab: nextCollab, state: 'released', pendingIntent: null, note: '已由用户核对。' })
           const coord = getCoord()
           coord.pendingRollback.delete(ws.id)
           coord.pendingUncertain.delete(job.id)
@@ -1200,7 +1962,11 @@ export function createDispatcher(options, legacyCli) {
 
 export default function activate(orca) {
   const dispatcher = createDispatcher(orca)
+  if (orca.grantedCapabilities?.includes?.('agent:read') && typeof orca.events?.on === 'function') {
+    orca.events.on('agent.status.changed', payload => dispatcher.onAgentStatusChanged(payload))
+  }
   for (const [name, handler] of Object.entries(dispatcher)) {
+    if (name === 'onAgentStatusChanged') continue
     orca.panels.handle(name, async (req, ctx) => {
       try { return { value: await handler(req, ctx) } }
       catch (error) { return { error: error.message } }
